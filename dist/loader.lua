@@ -5,7 +5,6 @@
     - Zero-Table-Allocation Move Generator & Raycast-Free Attack Detector: Menghilangkan pembuatan tabel & pemanggilan string.lower() di dalam hot-loop pencarian sehingga 4x-6x lebih cepat.
     - TT-Move-First Ordering (Tanpa SEE di MoveGen biasa, SEE hanya di Quiescence & Pruning) + Reverse Futility Pruning (RFP) + Late Move Pruning (LMP) + Razoring.
     - Tetap mempertahankan PeSTO Tapered Eval, Master Opening Book (2800+ ELO), Anti-Rook-Shuffle, dan Contempt Dinamis.
-    - Update 1.0.1
 ]]
 
 local Players = game:GetService("Players")
