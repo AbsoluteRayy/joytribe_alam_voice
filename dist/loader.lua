@@ -1,5 +1,5 @@
 --[[
-    Joytribe Roblox Tool (Rayfield) - Full Edition + Alam Voice + Grandmaster Chess AI (Fixed & Complete)
+    Script Alam Voice izin tampil (Rayfield) - Catalog Edition + Grandmaster Chess AI
     Peningkatan Chess AI:
     - Zero-Allocation Make/Unmake Move + Incremental 53-bit Zobrist Hashing (NPS 6x lebih cepat).
     - Principal Variation Search (PVS) + Null-Move Pruning (NMP) + Dynamic LMR.
@@ -108,7 +108,7 @@ end
 
 local function notify(text)
     pcall(function()
-        Rayfield:Notify({ Title = "Joytribe", Content = text, Duration = 2.5 })
+        Rayfield:Notify({ Title = "Script Alam Voice izin tampil", Content = text, Duration = 2.5 })
     end)
 end
 
@@ -4401,12 +4401,12 @@ track(RunService.Heartbeat:Connect(function(dt)
 end))
 
 -- ---------------------------------------------------------------------------
--- UI Rayfield
+-- UI Rayfield (Catalog Layout - Script Alam Voice izin tampil)
 -- ---------------------------------------------------------------------------
 local Window = Rayfield:CreateWindow({
-    Name = "Joytribe | Tools + Alam Voice + Catur",
-    LoadingTitle = "Joytribe",
-    LoadingSubtitle = "Catur AI Grandmaster & Gambit, Jaring Auto-Catch, ESP & Movement",
+    Name = "Script Alam Voice izin tampil",
+    LoadingTitle = "Script Alam Voice izin tampil",
+    LoadingSubtitle = "Catalog Hub • Catur AI Grandmaster, Jaring & Gear, Combat, Teleport & Movement",
     ConfigurationSaving = { Enabled = false },
     KeySystem = false,
 })
@@ -4428,7 +4428,7 @@ local function addFeature(tab, spec)
     })
     if spec.key then
         tab:CreateKeybind({
-            Name = "Keybind " .. spec.name,
+            Name = "Keybind • " .. spec.name,
             CurrentKeybind = spec.key,
             HoldToInteract = false,
             Flag = spec.flag .. "Key",
@@ -4440,10 +4440,155 @@ local function addFeature(tab, spec)
     return toggle
 end
 
--- Tab Catur AI
-local ChessTab = Window:CreateTab("Catur AI", 4483362458)
+-- ===========================================================================
+-- CATALOG 1: ALAM VOICE (Minigame Jaring, Auto-Sell, Gear & Anti-Slip)
+-- ===========================================================================
+local AlamTab = Window:CreateTab("Catalog • Alam Voice", 4483362458)
 
+AlamTab:CreateSection("Status & Monitoring")
+avState.statusLabel = AlamTab:CreateLabel("Status: Menunggu UI 'Catch / Capture the ...'")
+
+AlamTab:CreateSection("Katalog 1 • Minigame Jaring & Capture")
+
+addFeature(AlamTab, {
+    name = "Auto-Catch Instan Saat 'Catch / Capture the ...' Muncul",
+    flag = "JoytribeAutoCatchMinigame",
+    default = false,
+    get = function() return state.autoCatchMinigame end,
+    set = function(value)
+        state.autoCatchMinigame = value
+        return true
+    end,
+})
+
+addFeature(AlamTab, {
+    name = "Freeze Hewan (Hentikan Gerakan Kesana-Kemari)",
+    flag = "JoytribeFreezeTarget",
+    default = false,
+    get = function() return state.freezeMovingTarget end,
+    set = function(value)
+        state.freezeMovingTarget = value
+        return true
+    end,
+})
+
+addFeature(AlamTab, {
+    name = "Auto-Klik Tombol Kotak Hijau Jaring (AFK Farm)",
+    flag = "JoytribeAutoGreenBtn",
+    default = false,
+    get = function() return state.autoClickGreenButton end,
+    set = function(value)
+        state.autoClickGreenButton = value
+        return true
+    end,
+})
+
+AlamTab:CreateSlider({
+    Name = "Kecepatan Klik Minigame Capture",
+    Range = { 0.01, 0.20 },
+    Increment = 0.01,
+    Suffix = " s",
+    CurrentValue = CONFIG.AlamVoice.ClickInterval,
+    Flag = "JoytribeCatchSpeed",
+    Callback = function(value)
+        CONFIG.AlamVoice.ClickInterval = value
+    end,
+})
+
+AlamTab:CreateSection("Katalog 2 • Ekonomi & Auto-Sell Hewan")
+
+addFeature(AlamTab, {
+    name = "Auto Sell Semua Hewan (Otomatis Berkala)",
+    flag = "JoytribeAutoSell",
+    get = function() return state.autoSell end,
+    set = function(value)
+        state.autoSell = value
+        if value then
+            cooldownTimers.autoSell = CONFIG.AlamVoice.AutoSellInterval
+        end
+        return true
+    end,
+})
+
+AlamTab:CreateSlider({
+    Name = "Interval Auto-Sell Hewan",
+    Range = { 1, 30 },
+    Increment = 1,
+    Suffix = " s",
+    CurrentValue = CONFIG.AlamVoice.AutoSellInterval,
+    Flag = "JoytribeAutoSellInterval",
+    Callback = function(value)
+        CONFIG.AlamVoice.AutoSellInterval = value
+    end,
+})
+
+AlamTab:CreateButton({
+    Name = "Jual Semua Hewan Sekarang (1x Remote)",
+    Callback = function()
+        sellAllAnimalsRemote(false)
+    end,
+})
+
+AlamTab:CreateSection("Katalog 3 • Gear & Perlindungan (Pisang / Snowball)")
+
+addFeature(AlamTab, {
+    name = "Bypass Cooldown Gear (Pisang & Snowball)",
+    flag = "JoytribeGearBypass",
+    get = function() return state.gearBypass end,
+    set = setGearBypass,
+})
+
+AlamTab:CreateSlider({
+    Name = "Interval Spam Gear",
+    Range = { 0.02, 1 },
+    Increment = 0.01,
+    Suffix = " s",
+    CurrentValue = CONFIG.AlamVoice.GearInterval,
+    Flag = "JoytribeGearInterval",
+    Callback = function(value)
+        CONFIG.AlamVoice.GearInterval = value
+    end,
+})
+
+AlamTab:CreateToggle({
+    Name = "Snowball Selalu Muncul di Tangan",
+    CurrentValue = CONFIG.AlamVoice.KeepSnowballInHand,
+    Flag = "JoytribeKeepSnowball",
+    Callback = function(value)
+        CONFIG.AlamVoice.KeepSnowballInHand = value
+    end,
+})
+
+addFeature(AlamTab, {
+    name = "Anti-Slip (Kebal Terpeleset Kulit Pisang)",
+    flag = "JoytribeAntiSlip",
+    get = function() return state.antiSlip end,
+    set = setAntiSlip,
+})
+
+AlamTab:CreateSection("Katalog 4 • Diagnostik Alam Voice")
+
+AlamTab:CreateButton({
+    Name = "Dump GUI Capture & Remote ke Clipboard",
+    Callback = function()
+        local ok, msg = dumpNetAndGuiStructure()
+        Rayfield:Notify({
+            Title = ok and "Dump Berhasil" or "Info",
+            Content = msg,
+            Duration = 3,
+        })
+    end,
+})
+
+-- ===========================================================================
+-- CATALOG 2: CATUR AI GRANDMASTER (Guideline 3D/2D, Auto-Move & Engine Tuning)
+-- ===========================================================================
+local ChessTab = Window:CreateTab("Catalog • Catur AI", 4483362458)
+
+ChessTab:CreateSection("Status Meja & Engine")
 chess.statusLabel = ChessTab:CreateLabel("Status Catur: Belum aktif")
+
+ChessTab:CreateSection("Katalog 1 • Visual & Guideline Papan")
 
 addFeature(ChessTab, {
     name = "Chess 3D Blue Guideline (Kotak & Garis Biru di Papan)",
@@ -4474,6 +4619,8 @@ addFeature(ChessTab, {
         return true
     end,
 })
+
+ChessTab:CreateSection("Katalog 2 • Otomasi Langkah & Promosi")
 
 addFeature(ChessTab, {
     name = "Auto-Move Catur (Jalan Otomatis Saat Giliranmu)",
@@ -4517,6 +4664,8 @@ ChessTab:CreateButton({
         end
     end,
 })
+
+ChessTab:CreateSection("Katalog 3 • Gaya Pembukaan & Parameter Engine")
 
 ChessTab:CreateDropdown({
     Name = "Gaya Pembukaan & Gambit",
@@ -4572,136 +4721,25 @@ ChessTab:CreateSlider({
     end,
 })
 
+ChessTab:CreateSection("Katalog 4 • Diagnostik Catur")
+
 ChessTab:CreateButton({
     Name = "Dump Debug State Catur ke Clipboard",
     Callback = dumpChessDebugInfo,
 })
 
--- Tab Alam Voice
-local AlamTab = Window:CreateTab("Alam Voice", 4483362458)
+-- ===========================================================================
+-- CATALOG 3: COMBAT & VISUAL (Aimbot & ESP dalam Satu Katalog Terstruktur)
+-- ===========================================================================
+local CombatTab = Window:CreateTab("Catalog • Combat & ESP", 4483362458)
 
-avState.statusLabel = AlamTab:CreateLabel("Status: Menunggu UI 'Catch / Capture the ...'")
+CombatTab:CreateSection("Katalog 1 • Aimbot & Target Lock")
 
-addFeature(AlamTab, {
-    name = "Auto-Catch Instan Saat 'Catch / Capture the ...' Muncul",
-    flag = "JoytribeAutoCatchMinigame",
-    default = false,
-    get = function() return state.autoCatchMinigame end,
-    set = function(value)
-        state.autoCatchMinigame = value
-        return true
-    end,
-})
-
-addFeature(AlamTab, {
-    name = "Freeze Hewan (Hentikan Gerakan Kesana-Kemari)",
-    flag = "JoytribeFreezeTarget",
-    default = false,
-    get = function() return state.freezeMovingTarget end,
-    set = function(value)
-        state.freezeMovingTarget = value
-        return true
-    end,
-})
-
-addFeature(AlamTab, {
-    name = "Auto-Klik Tombol Kotak Hijau Jaring (AFK Farm)",
-    flag = "JoytribeAutoGreenBtn",
-    default = false,
-    get = function() return state.autoClickGreenButton end,
-    set = function(value)
-        state.autoClickGreenButton = value
-        return true
-    end,
-})
-
-AlamTab:CreateSlider({
-    Name = "Kecepatan Klik Minigame Capture (Detik)",
-    Range = { 0.01, 0.20 },
-    Increment = 0.01,
-    Suffix = " s",
-    CurrentValue = CONFIG.AlamVoice.ClickInterval,
-    Flag = "JoytribeCatchSpeed",
-    Callback = function(value)
-        CONFIG.AlamVoice.ClickInterval = value
-    end,
-})
-
-AlamTab:CreateButton({
-    Name = "Dump GUI Capture & Remote ke Clipboard",
-    Callback = function()
-        local ok, msg = dumpNetAndGuiStructure()
-        Rayfield:Notify({
-            Title = ok and "Dump Berhasil" or "Info",
-            Content = msg,
-            Duration = 3,
-        })
-    end,
-})
-
-AlamTab:CreateButton({
-    Name = "Jual Semua Hewan Sekarang (Remote)",
-    Callback = function()
-        sellAllAnimalsRemote(false)
-    end,
-})
-
-addFeature(AlamTab, {
-    name = "Auto Sell Semua Hewan (Remote)",
-    flag = "JoytribeAutoSell",
-    get = function() return state.autoSell end,
-    set = function(value)
-        state.autoSell = value
-        if value then
-            cooldownTimers.autoSell = CONFIG.AlamVoice.AutoSellInterval
-        end
-        return true
-    end,
-})
-
-addFeature(AlamTab, {
-    name = "Bypass Cooldown Gear (Pisang & Snowball)",
-    flag = "JoytribeGearBypass",
-    get = function() return state.gearBypass end,
-    set = setGearBypass,
-})
-
-AlamTab:CreateSlider({
-    Name = "Interval Spam Gear (Detik)",
-    Range = { 0.02, 1 },
-    Increment = 0.01,
-    Suffix = " s",
-    CurrentValue = CONFIG.AlamVoice.GearInterval,
-    Flag = "JoytribeGearInterval",
-    Callback = function(value)
-        CONFIG.AlamVoice.GearInterval = value
-    end,
-})
-
-AlamTab:CreateToggle({
-    Name = "Snowball Selalu Muncul di Tangan",
-    CurrentValue = CONFIG.AlamVoice.KeepSnowballInHand,
-    Flag = "JoytribeKeepSnowball",
-    Callback = function(value)
-        CONFIG.AlamVoice.KeepSnowballInHand = value
-    end,
-})
-
-addFeature(AlamTab, {
-    name = "Anti-Slip (Kebal kulit pisang)",
-    flag = "JoytribeAntiSlip",
-    get = function() return state.antiSlip end,
-    set = setAntiSlip,
-})
-
--- Tab Aimbot
-local AimTab = Window:CreateTab("Aimbot", 4483362458)
-
-addFeature(AimTab, { name = "Aimbot", flag = "JoytribeAim", key = "G",
+addFeature(CombatTab, { name = "Aktifkan Aimbot", flag = "JoytribeAim", key = "G",
     get = function() return state.aim end, set = setAim })
 
-AimTab:CreateDropdown({
-    Name = "Tombol aktivasi",
+CombatTab:CreateDropdown({
+    Name = "Tombol Aktivasi Aimbot",
     Options = { "Right Mouse", "Left Mouse", "E", "Q", "LeftShift", "Always" },
     CurrentOption = { CONFIG.Aim.ActivationKey },
     MultipleOptions = false,
@@ -4714,8 +4752,8 @@ AimTab:CreateDropdown({
     end,
 })
 
-AimTab:CreateDropdown({
-    Name = "Bagian target",
+CombatTab:CreateDropdown({
+    Name = "Bagian Target",
     Options = { "Head", "HumanoidRootPart" },
     CurrentOption = { CONFIG.Aim.TargetPart },
     MultipleOptions = false,
@@ -4728,74 +4766,75 @@ AimTab:CreateDropdown({
     end,
 })
 
-AimTab:CreateSlider({
-    Name = "FOV (piksel)", Range = { 20, 600 }, Increment = 5, Suffix = " px",
+CombatTab:CreateSlider({
+    Name = "Radius FOV Aimbot", Range = { 20, 600 }, Increment = 5, Suffix = " px",
     CurrentValue = CONFIG.Aim.FOV, Flag = "JoytribeAimFov",
     Callback = function(value) CONFIG.Aim.FOV = value end,
 })
 
-AimTab:CreateSlider({
-    Name = "Kekuatan (1.00 = snap)", Range = { 0.05, 1 }, Increment = 0.05, Suffix = "",
+CombatTab:CreateSlider({
+    Name = "Kekuatan Lock (1.00 = Snap)", Range = { 0.05, 1 }, Increment = 0.05, Suffix = "",
     CurrentValue = CONFIG.Aim.Strength, Flag = "JoytribeAimStrength",
     Callback = function(value) CONFIG.Aim.Strength = value end,
 })
 
-AimTab:CreateSlider({
-    Name = "Prediksi gerak (detik)", Range = { 0, 0.5 }, Increment = 0.01, Suffix = " s",
+CombatTab:CreateSlider({
+    Name = "Prediksi Gerak Target", Range = { 0, 0.5 }, Increment = 0.01, Suffix = " s",
     CurrentValue = CONFIG.Aim.PredictionSeconds, Flag = "JoytribeAimPredict",
     Callback = function(value) CONFIG.Aim.PredictionSeconds = value end,
 })
 
-AimTab:CreateSlider({
-    Name = "Jarak maksimum", Range = { 100, 5000 }, Increment = 50, Suffix = " studs",
+CombatTab:CreateSlider({
+    Name = "Jarak Maksimum Aimbot", Range = { 100, 5000 }, Increment = 50, Suffix = " studs",
     CurrentValue = CONFIG.Aim.MaxDistance, Flag = "JoytribeAimDistance",
     Callback = function(value) CONFIG.Aim.MaxDistance = value end,
 })
 
-AimTab:CreateToggle({
-    Name = "Wall check", CurrentValue = CONFIG.Aim.WallCheck, Flag = "JoytribeAimWall",
+CombatTab:CreateToggle({
+    Name = "Wall Check (Cek Dinding)", CurrentValue = CONFIG.Aim.WallCheck, Flag = "JoytribeAimWall",
     Callback = function(value) CONFIG.Aim.WallCheck = value end,
 })
 
-AimTab:CreateToggle({
-    Name = "Team check", CurrentValue = CONFIG.Aim.TeamCheck, Flag = "JoytribeAimTeam",
+CombatTab:CreateToggle({
+    Name = "Team Check Aimbot", CurrentValue = CONFIG.Aim.TeamCheck, Flag = "JoytribeAimTeam",
     Callback = function(value) CONFIG.Aim.TeamCheck = value end,
 })
 
-AimTab:CreateToggle({
-    Name = "Tampilkan lingkaran FOV", CurrentValue = CONFIG.Aim.ShowFov, Flag = "JoytribeAimShow",
+CombatTab:CreateToggle({
+    Name = "Tampilkan Lingkaran FOV", CurrentValue = CONFIG.Aim.ShowFov, Flag = "JoytribeAimShow",
     Callback = function(value) CONFIG.Aim.ShowFov = value end,
 })
 
--- Tab ESP
-local EspTab = Window:CreateTab("ESP", 4483362458)
+CombatTab:CreateSection("Katalog 2 • ESP Highlight Pemain")
 
-addFeature(EspTab, { name = "ESP", flag = "JoytribeEsp", key = "F6",
+addFeature(CombatTab, { name = "Aktifkan ESP Highlight", flag = "JoytribeEsp", key = "F6",
     get = function() return state.esp end, set = setEsp })
 
-EspTab:CreateToggle({
-    Name = "Team check (sembunyikan satu tim)", CurrentValue = CONFIG.ESP.TeamCheck, Flag = "JoytribeEspTeam",
+CombatTab:CreateToggle({
+    Name = "Team Check ESP (Sembunyikan Satu Tim)", CurrentValue = CONFIG.ESP.TeamCheck, Flag = "JoytribeEspTeam",
     Callback = function(value) CONFIG.ESP.TeamCheck = value end,
 })
 
-EspTab:CreateToggle({
-    Name = "Pakai warna tim", CurrentValue = CONFIG.ESP.UseTeamColor, Flag = "JoytribeEspTeamColor",
+CombatTab:CreateToggle({
+    Name = "Gunakan Warna Tim Otomatis", CurrentValue = CONFIG.ESP.UseTeamColor, Flag = "JoytribeEspTeamColor",
     Callback = function(value) CONFIG.ESP.UseTeamColor = value end,
 })
 
-EspTab:CreateColorPicker({
-    Name = "Warna default", Color = CONFIG.ESP.DefaultColor, Flag = "JoytribeEspColor",
+CombatTab:CreateColorPicker({
+    Name = "Warna Highlight Default", Color = CONFIG.ESP.DefaultColor, Flag = "JoytribeEspColor",
     Callback = function(value) CONFIG.ESP.DefaultColor = value end,
 })
 
-EspTab:CreateSlider({
-    Name = "Jarak maksimum", Range = { 100, 5000 }, Increment = 50, Suffix = " studs",
+CombatTab:CreateSlider({
+    Name = "Jarak Maksimum ESP", Range = { 100, 5000 }, Increment = 50, Suffix = " studs",
     CurrentValue = CONFIG.ESP.MaxDistance, Flag = "JoytribeEspDistance",
     Callback = function(value) CONFIG.ESP.MaxDistance = value end,
 })
 
--- Tab Teleport
-local TeleportTab = Window:CreateTab("Teleport", 4483362458)
+-- ===========================================================================
+-- CATALOG 4: TELEPORT & NAVIGASI (Pemain, Koordinat, Kursor & Waypoint)
+-- ===========================================================================
+local TeleportTab = Window:CreateTab("Catalog • Teleport", 4483362458)
 
 local selectedPlayerName = nil
 
@@ -4816,8 +4855,10 @@ end
 local initialNames = playerNames()
 selectedPlayerName = initialNames[1]
 
+TeleportTab:CreateSection("Katalog 1 • Teleport ke Pemain")
+
 local playerDropdown = TeleportTab:CreateDropdown({
-    Name = "Pilih pemain",
+    Name = "Pilih Pemain Tujuan",
     Options = initialNames,
     CurrentOption = { initialNames[1] },
     MultipleOptions = false,
@@ -4838,15 +4879,17 @@ local function refreshPlayerDropdown()
     end
 end
 
-TeleportTab:CreateButton({ Name = "Refresh daftar pemain", Callback = refreshPlayerDropdown })
+TeleportTab:CreateButton({ Name = "Refresh Daftar Pemain", Callback = refreshPlayerDropdown })
 
 TeleportTab:CreateButton({
-    Name = "Teleport ke pemain terpilih",
+    Name = "Teleport ke Pemain Terpilih",
     Callback = function() teleportToPlayerByName(selectedPlayerName) end,
 })
 
+TeleportTab:CreateSection("Katalog 2 • Koordinat, Kursor & Waypoint")
+
 TeleportTab:CreateInput({
-    Name = "Teleport ke koordinat (x, y, z)",
+    Name = "Teleport ke Koordinat (x, y, z)",
     CurrentValue = "",
     PlaceholderText = "contoh: 0, 50, 0",
     RemoveTextAfterFocusLost = false,
@@ -4865,7 +4908,7 @@ TeleportTab:CreateInput({
 })
 
 TeleportTab:CreateKeybind({
-    Name = "Teleport ke posisi kursor",
+    Name = "Teleport ke Posisi Kursor",
     CurrentKeybind = "T",
     HoldToInteract = false,
     Flag = "JoytribeTpMouseKey",
@@ -4873,7 +4916,7 @@ TeleportTab:CreateKeybind({
 })
 
 TeleportTab:CreateButton({
-    Name = "Simpan posisi sekarang",
+    Name = "Simpan Posisi Waypoint Sekarang",
     Callback = function()
         local root = getCharacterParts(LocalPlayer.Character)
         if root then
@@ -4886,7 +4929,7 @@ TeleportTab:CreateButton({
 })
 
 TeleportTab:CreateButton({
-    Name = "Kembali ke posisi tersimpan",
+    Name = "Kembali ke Posisi Waypoint Tersimpan",
     Callback = function()
         if savedCFrame then
             teleportTo(savedCFrame)
@@ -4896,8 +4939,10 @@ TeleportTab:CreateButton({
     end,
 })
 
+TeleportTab:CreateSection("Katalog 3 • Pengaturan Kecepatan Teleport")
+
 TeleportTab:CreateSlider({
-    Name = "Kecepatan teleport (0 = instan)", Range = { 0, 500 }, Increment = 10, Suffix = " studs/s",
+    Name = "Kecepatan Teleport (0 = Instan)", Range = { 0, 500 }, Increment = 10, Suffix = " studs/s",
     CurrentValue = CONFIG.Teleport.StudsPerSecond, Flag = "JoytribeTpSpeed",
     Callback = function(value) CONFIG.Teleport.StudsPerSecond = value end,
 })
@@ -4905,42 +4950,45 @@ TeleportTab:CreateSlider({
 track(Players.PlayerAdded:Connect(function() task.defer(refreshPlayerDropdown) end))
 track(Players.PlayerRemoving:Connect(function() task.defer(refreshPlayerDropdown) end))
 
--- Tab Movement
-local MoveTab = Window:CreateTab("Movement", 4483362458)
+-- ===========================================================================
+-- CATALOG 5: MOVEMENT & TOOLS (Mobilitas Karakter & Utilitas Item)
+-- ===========================================================================
+local MoveToolsTab = Window:CreateTab("Catalog • Movement & Tools", 4483362458)
 
-addFeature(MoveTab, { name = "Fly", flag = "JoytribeFly", key = "F7",
+MoveToolsTab:CreateSection("Katalog 1 • Mobilitas & Fisika Karakter")
+
+addFeature(MoveToolsTab, { name = "Fly (Terbang Bebas)", flag = "JoytribeFly", key = "F7",
     get = function() return state.fly end, set = setFly })
 
-MoveTab:CreateSlider({
-    Name = "Kecepatan fly", Range = { 10, 300 }, Increment = 5, Suffix = " studs/s",
+MoveToolsTab:CreateSlider({
+    Name = "Kecepatan Fly", Range = { 10, 300 }, Increment = 5, Suffix = " studs/s",
     CurrentValue = CONFIG.Fly.Speed, Flag = "JoytribeFlySpeed",
     Callback = function(value) CONFIG.Fly.Speed = value end,
 })
 
-addFeature(MoveTab, { name = "Speed", flag = "JoytribeSpeed", key = "F8",
+addFeature(MoveToolsTab, { name = "Custom WalkSpeed", flag = "JoytribeSpeed", key = "F8",
     get = function() return state.speed end, set = setSpeed })
 
-MoveTab:CreateSlider({
-    Name = "WalkSpeed", Range = { 16, 200 }, Increment = 1, Suffix = "",
+MoveToolsTab:CreateSlider({
+    Name = "Nilai WalkSpeed", Range = { 16, 200 }, Increment = 1, Suffix = "",
     CurrentValue = CONFIG.Speed.WalkSpeed, Flag = "JoytribeWalkSpeed",
     Callback = function(value) CONFIG.Speed.WalkSpeed = value end,
 })
 
-addFeature(MoveTab, { name = "Noclip", flag = "JoytribeNoclip", key = "N",
+addFeature(MoveToolsTab, { name = "Noclip (Tembus Dinding)", flag = "JoytribeNoclip", key = "N",
     get = function() return state.noclip end, set = setNoclip })
 
-addFeature(MoveTab, { name = "Infinite Jump", flag = "JoytribeInfJump",
+addFeature(MoveToolsTab, { name = "Infinite Jump (Lompat Tanpa Batas)", flag = "JoytribeInfJump",
     get = function() return state.infJump end,
     set = function(value) state.infJump = value end })
 
--- Tab Tools
-local ToolsTab = Window:CreateTab("Tools", 4483362458)
+MoveToolsTab:CreateSection("Katalog 2 • Otomasi Tool & Anti-Cooldown")
 
-addFeature(ToolsTab, { name = "Anti-cooldown Tool (heuristik)", flag = "JoytribeCooldown",
+addFeature(MoveToolsTab, { name = "Anti-Cooldown Tool (Heuristik)", flag = "JoytribeCooldown",
     get = function() return state.cooldown end, set = setCooldown })
 
-ToolsTab:CreateInput({
-    Name = "Pola nama cooldown tambahan (pisah koma)",
+MoveToolsTab:CreateInput({
+    Name = "Pola Nama Cooldown Tambahan (Pisah Koma)",
     CurrentValue = "",
     PlaceholderText = "contoh: reload, delay",
     RemoveTextAfterFocusLost = false,
@@ -4954,25 +5002,27 @@ ToolsTab:CreateInput({
     end,
 })
 
-ToolsTab:CreateButton({
-    Name = "Pindai cooldown sekarang",
+MoveToolsTab:CreateButton({
+    Name = "Pindai Cooldown Sekarang",
     Callback = function()
         local found = scanAllTools()
         notify("Ditemukan " .. found .. " nilai cooldown baru")
     end,
 })
 
-addFeature(ToolsTab, { name = "Auto use Tool", flag = "JoytribeAutoUse",
+addFeature(MoveToolsTab, { name = "Auto-Use Tool Terpasang", flag = "JoytribeAutoUse",
     get = function() return state.autoUse end,
     set = function(value) state.autoUse = value end })
 
-ToolsTab:CreateSlider({
-    Name = "Interval auto use", Range = { 0.05, 1 }, Increment = 0.05, Suffix = " s",
+MoveToolsTab:CreateSlider({
+    Name = "Interval Auto-Use Tool", Range = { 0.05, 1 }, Increment = 0.05, Suffix = " s",
     CurrentValue = CONFIG.AutoUse.Interval, Flag = "JoytribeAutoUseInterval",
     Callback = function(value) CONFIG.AutoUse.Interval = value end,
 })
 
-addFeature(ToolsTab, { name = "Anti-AFK", flag = "JoytribeAntiAfk", default = true,
+MoveToolsTab:CreateSection("Katalog 3 • Utilitas Sesi")
+
+addFeature(MoveToolsTab, { name = "Anti-AFK (Cegah Kick Idle)", flag = "JoytribeAntiAfk", default = true,
     get = function() return state.antiAfk end,
     set = function(value) state.antiAfk = value end })
 
