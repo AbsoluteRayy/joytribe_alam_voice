@@ -1674,8 +1674,13 @@ chess = {
     lastRepTableId = nil,
 }
 
+local function matchPromoTitleText(txt)
+    local low = string.lower(txt or "")
+    return string.find(low, "pilih promosi", 1, true) ~= nil
+end
+
 for _, inst in ipairs(PlayerGui:GetDescendants()) do
-    if inst:IsA("TextLabel") and isPromoTitleText(inst.Text) then
+    if inst:IsA("TextLabel") and matchPromoTitleText(inst.Text) then
         chess.cachedPromoHeader = inst
         break
     end
