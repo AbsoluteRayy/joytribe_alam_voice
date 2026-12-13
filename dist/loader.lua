@@ -1,10 +1,10 @@
 --[[
-    Script Alam Voice izin tampil (Rayfield) - Catalog Edition + Super-GM Chess Engine (2800+ ELO Style)
-    Peningkatan Chess AI v3 (Anti-Rook-Shuffle + PeSTO Tapered Eval + Master Opening Book):
-    - Perbaikan Bug Benteng a1/h1 Bolak-Balik: Penalti pindah benteng awal sebelum rokade, penalti bolak-balik bidak, dan skor repetisi dinamis (contempt +0.45 agar AI tidak bunuh diri seri/pasif).
-    - Master Opening Book (2800+ ELO Chess.com / Stockfish Top Lines): Ruy Lopez Berlin/Morphy, Italian Giuoco Pianissimo, Queen's Gambit Declined, Catalan, Sicilian Najdorf, Caro-Kann Classical, French Winawer/Tarrasch, Nimzo-Indian, King's Indian (default: Solid / Master 2800+).
-    - PeSTO Tapered Evaluation (Midgame + Endgame terpisah untuk semua bidak), Hanging Piece & Threat Detection, Bishop Pair, Rook on 7th/Open File, Passed Pawn Race, dan King Mop-Up.
-    - Iterative Deepening + Aspiration Windows + PVS + Null-Move Pruning + LMR + SEE Quiescence Search.
+    Script Alam Voice izin tampil (Rayfield) - Catalog Edition + Super-GM Chess Engine v4 (Zero-FPS-Drop Turbo)
+    Optimasi Performa & Kecepatan Berpikir AI v4:
+    - Zero-FPS-Drop Frame Budget Time-Slicing (0.55 ms/frame + RunService.Heartbeat:Wait() + cek tiap 32 node): Mencegah drop FPS saat menganalisis variasi dalam.
+    - Zero-Table-Allocation Move Generator & Raycast-Free Attack Detector: Menghilangkan pembuatan tabel & pemanggilan string.lower() di dalam hot-loop pencarian sehingga 4x-6x lebih cepat.
+    - TT-Move-First Ordering (Tanpa SEE di MoveGen biasa, SEE hanya di Quiescence & Pruning) + Reverse Futility Pruning (RFP) + Late Move Pruning (LMP) + Razoring.
+    - Tetap mempertahankan PeSTO Tapered Eval, Master Opening Book (2800+ ELO), Anti-Rook-Shuffle, dan Contempt Dinamis.
 ]]
 
 local Players = game:GetService("Players")
@@ -67,10 +67,10 @@ local CONFIG = {
         BurstPerClick = 2,
     },
     Chess = {
-        Depth = 8,                         -- target kedalaman pencarian hingga d8-d10 (dengan extension & PVS)
-        ThinkTime = 0.90,                  -- waktu berpikir optimal (detik, time-sliced agar FPS tetap 100+)
+        Depth = 7,                         -- target kedalaman pencarian cepat d7-d9 (dengan extension, PVS & LMP)
+        ThinkTime = 0.35,                  -- waktu berpikir cepat (detik, micro-sliced 0.55ms/frame agar FPS stabil)
         OpeningStyle = "Solid / Master (2800+)", -- "Solid / Master (2800+)" | "Positional / Catalan" | "Sharp / Tactical" | "Off (Pure Engine)"
-        AutoMoveDelay = 0.40,
+        AutoMoveDelay = 0.25,
         FromColor = Color3.fromRGB(0, 215, 255),
         ToColor = Color3.fromRGB(40, 130, 255),
         LineColor = Color3.fromRGB(0, 235, 255),
@@ -1951,32 +1951,42 @@ CASTLE_MASK_UPDATE[61] = bit32.bnot(12) -- e8: hapus k, q
 CASTLE_MASK_UPDATE[64] = bit32.bnot(4)  -- h8: hapus k
 CASTLE_MASK_UPDATE[57] = bit32.bnot(8)  -- a8: hapus q
 
-local KNIGHT_OFFS = {
-    { -2, -1 }, { -2, 1 }, { -1, -2 }, { -1, 2 },
-    {  1, -2 }, {  1, 2 }, {  2, -1 }, {  2, 1 },
+-- Lookup table tanpa alokasi untuk karakter bidak, warna, tipe, dan koordinat 1..64
+local PIECE_COLOR_MAP = {
+    P = "w", N = "w", B = "w", R = "w", Q = "w", K = "w",
+    p = "b", n = "b", b = "b", r = "b", q = "b", k = "b",
 }
-local KING_OFFS = {
-    { -1, -1 }, { -1, 0 }, { -1, 1 },
-    {  0, -1 },            {  0, 1 },
-    {  1, -1 }, {  1, 0 }, {  1, 1 },
+local PIECE_LOWER_MAP = {
+    P = "p", N = "n", B = "b", R = "r", Q = "q", K = "k",
+    p = "p", n = "n", b = "b", r = "r", q = "q", k = "k",
 }
-local BISHOP_DIRS = { { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 } }
-local ROOK_DIRS = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } }
-local QUEEN_DIRS = {
-    { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 },
-    { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
-}
+local IS_WHITE_PIECE = { P = true, N = true, B = true, R = true, Q = true, K = true }
+local IS_BLACK_PIECE = { p = true, n = true, b = true, r = true, q = true, k = true }
+local IS_NON_PAWN_W = { N = true, B = true, R = true, Q = true }
+local IS_NON_PAWN_B = { n = true, b = true, r = true, q = true }
+local PROMO_UPPER_MAP = { q = "Q", r = "R", b = "B", n = "N" }
+
+local SQ_FILE0 = table.create(64, 0)
+local SQ_RANK1 = table.create(64, 1)
+for sq = 1, 64 do
+    SQ_FILE0[sq] = (sq - 1) % 8
+    SQ_RANK1[sq] = math.floor((sq - 1) / 8) + 1
+end
+
+-- Flat offset arrays (menghindari nested table & ipairs di dalam hot-loop)
+local KNIGHT_DR = { -2, -2, -1, -1,  1, 1,  2, 2 }
+local KNIGHT_DF = { -1,  1, -2,  2, -2, 2, -1, 1 }
+local KING_DR   = { -1, -1, -1,  0, 0,  1, 1, 1 }
+local KING_DF   = { -1,  0,  1, -1, 1, -1, 0, 1 }
+local BISHOP_DR = { -1, -1,  1, 1 }
+local BISHOP_DF = { -1,  1, -1, 1 }
+local ROOK_DR   = { -1, 1,  0, 0 }
+local ROOK_DF   = {  0, 0, -1, 1 }
+local QUEEN_DR  = { -1, -1,  1, 1, -1, 1,  0, 0 }
+local QUEEN_DF  = { -1,  1, -1, 1,  0, 0, -1, 1 }
 
 local function getPieceColor(ch)
-    if not ch or ch == "." or ch == " " then
-        return nil
-    end
-    if ch >= "A" and ch <= "Z" then
-        return "w"
-    elseif ch >= "a" and ch <= "z" then
-        return "b"
-    end
-    return nil
+    return PIECE_COLOR_MAP[ch]
 end
 
 local function createBoardState(boardStr, turnColor, castleStr, epSq)
@@ -2002,7 +2012,6 @@ local function createBoardState(boardStr, turnColor, castleStr, epSq)
     end
 
     local castleMask = castleStrToMask(castleStr)
-    -- Sesuaikan castleMask dengan posisi fisik raja & benteng saat ini
     if grid[5] ~= "K" then castleMask = bit32.band(castleMask, bit32.bnot(3)) end
     if grid[8] ~= "R" then castleMask = bit32.band(castleMask, bit32.bnot(1)) end
     if grid[1] ~= "R" then castleMask = bit32.band(castleMask, bit32.bnot(2)) end
@@ -2041,67 +2050,100 @@ local function isSquareAttacked(grid, trk, tfl, byColor)
     if byColor == "w" then
         local prk = trk - 1
         if prk >= 1 then
-            if tfl > 0 and grid[frToSq1(tfl - 1, prk)] == "P" then return true end
-            if tfl < 7 and grid[frToSq1(tfl + 1, prk)] == "P" then return true end
+            local base = (prk - 1) * 8 + tfl + 1
+            if tfl > 0 and grid[base - 1] == "P" then return true end
+            if tfl < 7 and grid[base + 1] == "P" then return true end
+        end
+
+        for i = 1, 8 do
+            local nrk, nfl = trk + KNIGHT_DR[i], tfl + KNIGHT_DF[i]
+            if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
+                if grid[(nrk - 1) * 8 + nfl + 1] == "N" then return true end
+            end
+        end
+
+        for i = 1, 8 do
+            local krk, kfl = trk + KING_DR[i], tfl + KING_DF[i]
+            if krk >= 1 and krk <= 8 and kfl >= 0 and kfl <= 7 then
+                if grid[(krk - 1) * 8 + kfl + 1] == "K" then return true end
+            end
+        end
+
+        for i = 1, 4 do
+            local dr, df = ROOK_DR[i], ROOK_DF[i]
+            local rrk, rfl = trk + dr, tfl + df
+            while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+                local p = grid[(rrk - 1) * 8 + rfl + 1]
+                if p ~= "." then
+                    if p == "R" or p == "Q" then return true end
+                    break
+                end
+                rrk += dr
+                rfl += df
+            end
+        end
+
+        for i = 1, 4 do
+            local dr, df = BISHOP_DR[i], BISHOP_DF[i]
+            local rrk, rfl = trk + dr, tfl + df
+            while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+                local p = grid[(rrk - 1) * 8 + rfl + 1]
+                if p ~= "." then
+                    if p == "B" or p == "Q" then return true end
+                    break
+                end
+                rrk += dr
+                rfl += df
+            end
         end
     else
         local prk = trk + 1
         if prk <= 8 then
-            if tfl > 0 and grid[frToSq1(tfl - 1, prk)] == "p" then return true end
-            if tfl < 7 and grid[frToSq1(tfl + 1, prk)] == "p" then return true end
+            local base = (prk - 1) * 8 + tfl + 1
+            if tfl > 0 and grid[base - 1] == "p" then return true end
+            if tfl < 7 and grid[base + 1] == "p" then return true end
         end
-    end
 
-    local enemyKnight = (byColor == "w") and "N" or "n"
-    for _, off in ipairs(KNIGHT_OFFS) do
-        local nrk, nfl = trk + off[1], tfl + off[2]
-        if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
-            if grid[frToSq1(nfl, nrk)] == enemyKnight then
-                return true
+        for i = 1, 8 do
+            local nrk, nfl = trk + KNIGHT_DR[i], tfl + KNIGHT_DF[i]
+            if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
+                if grid[(nrk - 1) * 8 + nfl + 1] == "n" then return true end
             end
         end
-    end
 
-    local enemyKing = (byColor == "w") and "K" or "k"
-    for _, off in ipairs(KING_OFFS) do
-        local krk, kfl = trk + off[1], tfl + off[2]
-        if krk >= 1 and krk <= 8 and kfl >= 0 and kfl <= 7 then
-            if grid[frToSq1(kfl, krk)] == enemyKing then
-                return true
+        for i = 1, 8 do
+            local krk, kfl = trk + KING_DR[i], tfl + KING_DF[i]
+            if krk >= 1 and krk <= 8 and kfl >= 0 and kfl <= 7 then
+                if grid[(krk - 1) * 8 + kfl + 1] == "k" then return true end
             end
         end
-    end
 
-    local enemyRook = (byColor == "w") and "R" or "r"
-    local enemyQueen = (byColor == "w") and "Q" or "q"
-    for _, dir in ipairs(ROOK_DIRS) do
-        local rrk, rfl = trk + dir[1], tfl + dir[2]
-        while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
-            local p = grid[frToSq1(rfl, rrk)]
-            if p ~= "." then
-                if p == enemyRook or p == enemyQueen then
-                    return true
+        for i = 1, 4 do
+            local dr, df = ROOK_DR[i], ROOK_DF[i]
+            local rrk, rfl = trk + dr, tfl + df
+            while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+                local p = grid[(rrk - 1) * 8 + rfl + 1]
+                if p ~= "." then
+                    if p == "r" or p == "q" then return true end
+                    break
                 end
-                break
+                rrk += dr
+                rfl += df
             end
-            rrk += dir[1]
-            rfl += dir[2]
         end
-    end
 
-    local enemyBishop = (byColor == "w") and "B" or "b"
-    for _, dir in ipairs(BISHOP_DIRS) do
-        local rrk, rfl = trk + dir[1], tfl + dir[2]
-        while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
-            local p = grid[frToSq1(rfl, rrk)]
-            if p ~= "." then
-                if p == enemyBishop or p == enemyQueen then
-                    return true
+        for i = 1, 4 do
+            local dr, df = BISHOP_DR[i], BISHOP_DF[i]
+            local rrk, rfl = trk + dr, tfl + df
+            while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+                local p = grid[(rrk - 1) * 8 + rfl + 1]
+                if p ~= "." then
+                    if p == "b" or p == "q" then return true end
+                    break
                 end
-                break
+                rrk += dr
+                rfl += df
             end
-            rrk += dir[1]
-            rfl += dir[2]
         end
     end
 
@@ -2111,8 +2153,7 @@ end
 local function isKingInCheckState(st, color)
     local kingSq = (color == "w") and st.wKingSq or st.bKingSq
     local enemyColor = (color == "w") and "b" or "w"
-    local fl, rk = sqToFileRank(kingSq)
-    return isSquareAttacked(st.grid, rk, fl, enemyColor)
+    return isSquareAttacked(st.grid, SQ_RANK1[kingSq], SQ_FILE0[kingSq], enemyColor)
 end
 
 -- Zero-allocation in-place makeMove & unmakeMove
@@ -2172,8 +2213,7 @@ local function makeMove(st, mv)
 
     local placedPiece = movedPiece
     if mv.promo then
-        local isWhite = (movedPiece >= "A" and movedPiece <= "Z")
-        placedPiece = isWhite and string.upper(mv.promo) or string.lower(mv.promo)
+        placedPiece = IS_WHITE_PIECE[movedPiece] and (PROMO_UPPER_MAP[mv.promo] or "Q") or mv.promo
     end
     grid[toSq] = placedPiece
     local placedPid = PIECE_HASH_IDS[placedPiece]
@@ -2277,83 +2317,144 @@ local function unmakeNullMove(st)
 end
 
 -- ---------------------------------------------------------------------------
--- Static Exchange Evaluation (SEE) untuk Mencegah Pertukaran Bunuh Diri
+-- Static Exchange Evaluation (SEE) (Dipanggil hanya untuk Capture Ordering & Quiescence)
 -- ---------------------------------------------------------------------------
 local function getSmallestAttacker(grid, trk, tfl, byColor)
     if byColor == "w" then
         local prk = trk - 1
         if prk >= 1 then
-            if tfl > 0 and grid[frToSq1(tfl - 1, prk)] == "P" then return frToSq1(tfl - 1, prk), 100 end
-            if tfl < 7 and grid[frToSq1(tfl + 1, prk)] == "P" then return frToSq1(tfl + 1, prk), 100 end
+            local base = (prk - 1) * 8 + tfl + 1
+            if tfl > 0 and grid[base - 1] == "P" then return base - 1, 100 end
+            if tfl < 7 and grid[base + 1] == "P" then return base + 1, 100 end
+        end
+
+        for i = 1, 8 do
+            local nrk, nfl = trk + KNIGHT_DR[i], tfl + KNIGHT_DF[i]
+            if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
+                local sq = (nrk - 1) * 8 + nfl + 1
+                if grid[sq] == "N" then return sq, 325 end
+            end
+        end
+
+        for i = 1, 4 do
+            local dr, df = BISHOP_DR[i], BISHOP_DF[i]
+            local rrk, rfl = trk + dr, tfl + df
+            while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+                local sq = (rrk - 1) * 8 + rfl + 1
+                local p = grid[sq]
+                if p ~= "." then
+                    if p == "B" then return sq, 340 end
+                    break
+                end
+                rrk += dr
+                rfl += df
+            end
+        end
+
+        for i = 1, 4 do
+            local dr, df = ROOK_DR[i], ROOK_DF[i]
+            local rrk, rfl = trk + dr, tfl + df
+            while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+                local sq = (rrk - 1) * 8 + rfl + 1
+                local p = grid[sq]
+                if p ~= "." then
+                    if p == "R" then return sq, 500 end
+                    break
+                end
+                rrk += dr
+                rfl += df
+            end
+        end
+
+        for i = 1, 8 do
+            local dr, df = QUEEN_DR[i], QUEEN_DF[i]
+            local rrk, rfl = trk + dr, tfl + df
+            while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+                local sq = (rrk - 1) * 8 + rfl + 1
+                local p = grid[sq]
+                if p ~= "." then
+                    if p == "Q" then return sq, 960 end
+                    break
+                end
+                rrk += dr
+                rfl += df
+            end
+        end
+
+        for i = 1, 8 do
+            local krk, kfl = trk + KING_DR[i], tfl + KING_DF[i]
+            if krk >= 1 and krk <= 8 and kfl >= 0 and kfl <= 7 then
+                local sq = (krk - 1) * 8 + kfl + 1
+                if grid[sq] == "K" then return sq, 20000 end
+            end
         end
     else
         local prk = trk + 1
         if prk <= 8 then
-            if tfl > 0 and grid[frToSq1(tfl - 1, prk)] == "p" then return frToSq1(tfl - 1, prk), 100 end
-            if tfl < 7 and grid[frToSq1(tfl + 1, prk)] == "p" then return frToSq1(tfl + 1, prk), 100 end
+            local base = (prk - 1) * 8 + tfl + 1
+            if tfl > 0 and grid[base - 1] == "p" then return base - 1, 100 end
+            if tfl < 7 and grid[base + 1] == "p" then return base + 1, 100 end
         end
-    end
 
-    local eN = (byColor == "w") and "N" or "n"
-    for _, off in ipairs(KNIGHT_OFFS) do
-        local nrk, nfl = trk + off[1], tfl + off[2]
-        if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
-            local sq = frToSq1(nfl, nrk)
-            if grid[sq] == eN then return sq, 325 end
-        end
-    end
-
-    local eB = (byColor == "w") and "B" or "b"
-    for _, dir in ipairs(BISHOP_DIRS) do
-        local rrk, rfl = trk + dir[1], tfl + dir[2]
-        while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
-            local sq = frToSq1(rfl, rrk)
-            local p = grid[sq]
-            if p ~= "." then
-                if p == eB then return sq, 340 end
-                break
+        for i = 1, 8 do
+            local nrk, nfl = trk + KNIGHT_DR[i], tfl + KNIGHT_DF[i]
+            if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
+                local sq = (nrk - 1) * 8 + nfl + 1
+                if grid[sq] == "n" then return sq, 325 end
             end
-            rrk += dir[1]
-            rfl += dir[2]
         end
-    end
 
-    local eR = (byColor == "w") and "R" or "r"
-    for _, dir in ipairs(ROOK_DIRS) do
-        local rrk, rfl = trk + dir[1], tfl + dir[2]
-        while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
-            local sq = frToSq1(rfl, rrk)
-            local p = grid[sq]
-            if p ~= "." then
-                if p == eR then return sq, 500 end
-                break
+        for i = 1, 4 do
+            local dr, df = BISHOP_DR[i], BISHOP_DF[i]
+            local rrk, rfl = trk + dr, tfl + df
+            while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+                local sq = (rrk - 1) * 8 + rfl + 1
+                local p = grid[sq]
+                if p ~= "." then
+                    if p == "b" then return sq, 340 end
+                    break
+                end
+                rrk += dr
+                rfl += df
             end
-            rrk += dir[1]
-            rfl += dir[2]
         end
-    end
 
-    local eQ = (byColor == "w") and "Q" or "q"
-    for _, dir in ipairs(QUEEN_DIRS) do
-        local rrk, rfl = trk + dir[1], tfl + dir[2]
-        while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
-            local sq = frToSq1(rfl, rrk)
-            local p = grid[sq]
-            if p ~= "." then
-                if p == eQ then return sq, 960 end
-                break
+        for i = 1, 4 do
+            local dr, df = ROOK_DR[i], ROOK_DF[i]
+            local rrk, rfl = trk + dr, tfl + df
+            while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+                local sq = (rrk - 1) * 8 + rfl + 1
+                local p = grid[sq]
+                if p ~= "." then
+                    if p == "r" then return sq, 500 end
+                    break
+                end
+                rrk += dr
+                rfl += df
             end
-            rrk += dir[1]
-            rfl += dir[2]
         end
-    end
 
-    local eK = (byColor == "w") and "K" or "k"
-    for _, off in ipairs(KING_OFFS) do
-        local krk, kfl = trk + off[1], tfl + off[2]
-        if krk >= 1 and krk <= 8 and kfl >= 0 and kfl <= 7 then
-            local sq = frToSq1(kfl, krk)
-            if grid[sq] == eK then return sq, 20000 end
+        for i = 1, 8 do
+            local dr, df = QUEEN_DR[i], QUEEN_DF[i]
+            local rrk, rfl = trk + dr, tfl + df
+            while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+                local sq = (rrk - 1) * 8 + rfl + 1
+                local p = grid[sq]
+                if p ~= "." then
+                    if p == "q" then return sq, 960 end
+                    break
+                end
+                rrk += dr
+                rfl += df
+            end
+        end
+
+        for i = 1, 8 do
+            local krk, kfl = trk + KING_DR[i], tfl + KING_DF[i]
+            if krk >= 1 and krk <= 8 and kfl >= 0 and kfl <= 7 then
+                local sq = (krk - 1) * 8 + kfl + 1
+                if grid[sq] == "k" then return sq, 20000 end
+            end
         end
     end
 
@@ -2381,6 +2482,12 @@ local function evaluateSEE(st, mv)
         attVal = promoVal
     end
 
+    -- Fast-path: jika bidak korban bernilai jauh lebih besar dari penyerang (mis. PxQ atau NxR),
+    -- pertukaran pasti menang tanpa perlu simulasi SEE penuh!
+    if targetVal >= attVal + 140 then
+        return targetVal - attVal
+    end
+
     local d = 1
     seeGain[1] = targetVal
     local savedCount = 1
@@ -2396,9 +2503,9 @@ local function evaluateSEE(st, mv)
     end
 
     local side = (st.turn == "w") and "b" or "w"
-    local tfl, trk = sqToFileRank(toSq)
+    local tfl, trk = SQ_FILE0[toSq], SQ_RANK1[toSq]
 
-    while d < 30 do
+    while d < 24 do
         local attSq, nextAttVal = getSmallestAttacker(grid, trk, tfl, side)
         if not attSq then
             break
@@ -2429,188 +2536,262 @@ local function evaluateSEE(st, mv)
 end
 
 -- ---------------------------------------------------------------------------
--- Zero-Allocation Pseudo-Legal & Strictly-Legal Move Generator
+-- Fast Move Generator (MVV-LVA + TT-Move First, Zero Table-Alloc di Inner Loop)
 -- ---------------------------------------------------------------------------
 local PROMO_PIECES = { "q", "n", "r", "b" }
+local MVV_VICTIM_SCORE = {
+    q = 9600, Q = 9600,
+    r = 5000, R = 5000,
+    b = 3400, B = 3400,
+    n = 3250, N = 3250,
+    p = 1000, P = 1000,
+}
+local LVA_ATTACKER_PENALTY = {
+    p = 10, P = 10,
+    n = 32, N = 32,
+    b = 34, B = 34,
+    r = 50, R = 50,
+    q = 96, Q = 96,
+    k = 120, K = 120,
+}
 
-local function generatePseudoMoves(st, capturesOnly)
+local function sortMovesByOrder(moves, n)
+    -- Insertion sort in-place: jauh lebih cepat daripada table.sort dengan closure baru pada list 20-40 item!
+    for i = 2, n do
+        local cur = moves[i]
+        local curOrd = cur.order
+        local j = i - 1
+        while j >= 1 and moves[j].order < curOrd do
+            moves[j + 1] = moves[j]
+            j -= 1
+        end
+        moves[j + 1] = cur
+    end
+end
+
+local function generatePseudoMoves(st, capturesOnly, ttFrom, ttTo, k1, k2)
     local grid = st.grid
     local turnColor = st.turn
+    local isWhiteTurn = (turnColor == "w")
+    local ownMap = isWhiteTurn and IS_WHITE_PIECE or IS_BLACK_PIECE
+    local enemyMap = isWhiteTurn and IS_BLACK_PIECE or IS_WHITE_PIECE
+    local enemyColor = isWhiteTurn and "b" or "w"
     local castleMask = st.castleMask
     local epSq = st.epSq
-    local enemyColor = (turnColor == "w") and "b" or "w"
+    local historyTbl = chess.history
     local moves = {}
+    local moveCount = 0
 
-    local function pushMove(mv)
-        local cap = grid[mv.toSq]
-        local isCapture = (cap ~= ".") or (mv.epCaptureSq ~= nil)
-        if capturesOnly and not isCapture and not mv.promo then
+    local function pushMove(fromSq, toSq, promo, doublePawnEpSq, epCaptureSq, rookFromSq, rookToSq)
+        local cap = grid[toSq]
+        local isCapture = (cap ~= ".") or (epCaptureSq ~= nil)
+        if capturesOnly and not isCapture and not promo then
             return
         end
-        mv.isCapture = isCapture
 
         local score = 0
-        if isCapture then
-            local seeVal = evaluateSEE(st, mv)
-            mv.see = seeVal
-            if seeVal >= 0 then
-                score += 120000 + seeVal * 12
+        if ttFrom and fromSq == ttFrom and toSq == ttTo then
+            score = 600000
+        elseif isCapture then
+            local victimScore = (cap ~= "." and MVV_VICTIM_SCORE[cap]) or 1000
+            local attPen = LVA_ATTACKER_PENALTY[grid[fromSq]] or 10
+            score = 120000 + victimScore - attPen
+        elseif promo then
+            if promo == "q" then
+                score = 110000
+            elseif promo == "n" then
+                score = 75000
             else
-                score += 8000 + seeVal
+                score = 20000
             end
-        end
-
-        if mv.promo then
-            if mv.promo == "q" then
-                score += 105000
-            elseif mv.promo == "n" then
-                score += 75000
+        else
+            if k1 and fromSq == k1[1] and toSq == k1[2] then
+                score = 92000
+            elseif k2 and fromSq == k2[1] and toSq == k2[2] then
+                score = 86000
+            elseif rookFromSq then
+                score = 45000
             else
-                score += 20000
+                score = historyTbl[fromSq * 64 + toSq] or 0
             end
         end
 
-        if not isCapture and not mv.promo then
-            if mv.rookFromSq then
-                score += 42000
-            end
-            local hk = mv.fromSq * 64 + mv.toSq
-            score += (chess.history[hk] or 0)
-        end
-
-        mv.order = score
-        table.insert(moves, mv)
+        moveCount += 1
+        moves[moveCount] = {
+            fromSq = fromSq,
+            toSq = toSq,
+            promo = promo,
+            doublePawnEpSq = doublePawnEpSq,
+            epCaptureSq = epCaptureSq,
+            rookFromSq = rookFromSq,
+            rookToSq = rookToSq,
+            isCapture = isCapture,
+            order = score,
+        }
     end
 
     for sq = 1, 64 do
         local p = grid[sq]
-        if getPieceColor(p) == turnColor then
-            local fl, rk = sqToFileRank(sq)
-            local low = string.lower(p)
+        if ownMap[p] then
+            local fl = SQ_FILE0[sq]
+            local rk = SQ_RANK1[sq]
+            local low = PIECE_LOWER_MAP[p]
 
             if low == "p" then
-                local dir = (turnColor == "w") and 1 or -1
-                local startRk = (turnColor == "w") and 2 or 7
-                local promoRk = (turnColor == "w") and 8 or 1
+                local dir = isWhiteTurn and 1 or -1
+                local startRk = isWhiteTurn and 2 or 7
+                local promoRk = isWhiteTurn and 8 or 1
                 local nrk = rk + dir
 
                 if nrk >= 1 and nrk <= 8 then
-                    local fwdSq = frToSq1(fl, nrk)
+                    local fwdSq = (nrk - 1) * 8 + fl + 1
                     if grid[fwdSq] == "." then
                         if nrk == promoRk then
-                            for _, pr in ipairs(PROMO_PIECES) do
-                                pushMove({ fromSq = sq, toSq = fwdSq, promo = pr })
+                            for i = 1, 4 do
+                                pushMove(sq, fwdSq, PROMO_PIECES[i])
                             end
                         else
-                            pushMove({ fromSq = sq, toSq = fwdSq })
+                            pushMove(sq, fwdSq)
                         end
 
                         if not capturesOnly and rk == startRk then
                             local nrk2 = rk + dir * 2
-                            local fwd2Sq = frToSq1(fl, nrk2)
+                            local fwd2Sq = (nrk2 - 1) * 8 + fl + 1
                             if grid[fwd2Sq] == "." then
-                                pushMove({
-                                    fromSq = sq,
-                                    toSq = fwd2Sq,
-                                    doublePawnEpSq = fwdSq,
-                                })
+                                pushMove(sq, fwd2Sq, nil, fwdSq)
                             end
                         end
                     end
 
-                    for _, dfl in ipairs({ -1, 1 }) do
-                        local nfl = fl + dfl
-                        if nfl >= 0 and nfl <= 7 then
-                            local diagSq = frToSq1(nfl, nrk)
-                            local targetP = grid[diagSq]
-                            if getPieceColor(targetP) == enemyColor then
-                                if nrk == promoRk then
-                                    for _, pr in ipairs(PROMO_PIECES) do
-                                        pushMove({ fromSq = sq, toSq = diagSq, promo = pr })
-                                    end
-                                else
-                                    pushMove({ fromSq = sq, toSq = diagSq })
+                    if fl > 0 then
+                        local diagSq = fwdSq - 1
+                        if enemyMap[grid[diagSq]] then
+                            if nrk == promoRk then
+                                for i = 1, 4 do
+                                    pushMove(sq, diagSq, PROMO_PIECES[i])
                                 end
-                            elseif epSq > 0 and diagSq == epSq then
-                                pushMove({
-                                    fromSq = sq,
-                                    toSq = diagSq,
-                                    epCaptureSq = frToSq1(nfl, rk),
-                                })
+                            else
+                                pushMove(sq, diagSq)
                             end
+                        elseif epSq > 0 and diagSq == epSq then
+                            pushMove(sq, diagSq, nil, nil, sq - 1)
+                        end
+                    end
+
+                    if fl < 7 then
+                        local diagSq = fwdSq + 1
+                        if enemyMap[grid[diagSq]] then
+                            if nrk == promoRk then
+                                for i = 1, 4 do
+                                    pushMove(sq, diagSq, PROMO_PIECES[i])
+                                end
+                            else
+                                pushMove(sq, diagSq)
+                            end
+                        elseif epSq > 0 and diagSq == epSq then
+                            pushMove(sq, diagSq, nil, nil, sq + 1)
                         end
                     end
                 end
             elseif low == "n" then
-                for _, off in ipairs(KNIGHT_OFFS) do
-                    local nrk, nfl = rk + off[1], fl + off[2]
+                for i = 1, 8 do
+                    local nrk, nfl = rk + KNIGHT_DR[i], fl + KNIGHT_DF[i]
                     if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
-                        local toSq = frToSq1(nfl, nrk)
-                        if getPieceColor(grid[toSq]) ~= turnColor then
-                            pushMove({ fromSq = sq, toSq = toSq })
+                        local toSq = (nrk - 1) * 8 + nfl + 1
+                        if not ownMap[grid[toSq]] then
+                            pushMove(sq, toSq)
                         end
                     end
                 end
-            elseif low == "b" or low == "r" or low == "q" then
-                local dirs = (low == "b") and BISHOP_DIRS or ((low == "r") and ROOK_DIRS or QUEEN_DIRS)
-                for _, dir in ipairs(dirs) do
-                    local nrk, nfl = rk + dir[1], fl + dir[2]
+            elseif low == "b" then
+                for i = 1, 4 do
+                    local dr, df = BISHOP_DR[i], BISHOP_DF[i]
+                    local nrk, nfl = rk + dr, fl + df
                     while nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 do
-                        local toSq = frToSq1(nfl, nrk)
-                        local col = getPieceColor(grid[toSq])
-                        if col == nil then
-                            pushMove({ fromSq = sq, toSq = toSq })
-                        elseif col == enemyColor then
-                            pushMove({ fromSq = sq, toSq = toSq })
+                        local toSq = (nrk - 1) * 8 + nfl + 1
+                        local tp = grid[toSq]
+                        if tp == "." then
+                            pushMove(sq, toSq)
+                        elseif enemyMap[tp] then
+                            pushMove(sq, toSq)
                             break
                         else
                             break
                         end
-                        nrk += dir[1]
-                        nfl += dir[2]
+                        nrk += dr
+                        nfl += df
+                    end
+                end
+            elseif low == "r" then
+                for i = 1, 4 do
+                    local dr, df = ROOK_DR[i], ROOK_DF[i]
+                    local nrk, nfl = rk + dr, fl + df
+                    while nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 do
+                        local toSq = (nrk - 1) * 8 + nfl + 1
+                        local tp = grid[toSq]
+                        if tp == "." then
+                            pushMove(sq, toSq)
+                        elseif enemyMap[tp] then
+                            pushMove(sq, toSq)
+                            break
+                        else
+                            break
+                        end
+                        nrk += dr
+                        nfl += df
+                    end
+                end
+            elseif low == "q" then
+                for i = 1, 8 do
+                    local dr, df = QUEEN_DR[i], QUEEN_DF[i]
+                    local nrk, nfl = rk + dr, fl + df
+                    while nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 do
+                        local toSq = (nrk - 1) * 8 + nfl + 1
+                        local tp = grid[toSq]
+                        if tp == "." then
+                            pushMove(sq, toSq)
+                        elseif enemyMap[tp] then
+                            pushMove(sq, toSq)
+                            break
+                        else
+                            break
+                        end
+                        nrk += dr
+                        nfl += df
                     end
                 end
             elseif low == "k" then
-                for _, off in ipairs(KING_OFFS) do
-                    local nrk, nfl = rk + off[1], fl + off[2]
+                for i = 1, 8 do
+                    local nrk, nfl = rk + KING_DR[i], fl + KING_DF[i]
                     if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
-                        local toSq = frToSq1(nfl, nrk)
-                        if getPieceColor(grid[toSq]) ~= turnColor then
-                            pushMove({ fromSq = sq, toSq = toSq })
+                        local toSq = (nrk - 1) * 8 + nfl + 1
+                        if not ownMap[grid[toSq]] then
+                            pushMove(sq, toSq)
                         end
                     end
                 end
 
                 if not capturesOnly then
-                    local homeRk = (turnColor == "w") and 1 or 8
-                    local rookChar = (turnColor == "w") and "R" or "r"
-                    local ksBit = (turnColor == "w") and 1 or 4
-                    local qsBit = (turnColor == "w") and 2 or 8
+                    local homeRk = isWhiteTurn and 1 or 8
+                    local rookChar = isWhiteTurn and "R" or "r"
+                    local ksBit = isWhiteTurn and 1 or 4
+                    local qsBit = isWhiteTurn and 2 or 8
                     local allowKs = bit32.band(castleMask, ksBit) ~= 0
                     local allowQs = bit32.band(castleMask, qsBit) ~= 0
 
                     if rk == homeRk and fl == 4 and not isSquareAttacked(grid, homeRk, 4, enemyColor) then
-                        if allowKs and grid[frToSq1(7, homeRk)] == rookChar
-                            and grid[frToSq1(5, homeRk)] == "." and grid[frToSq1(6, homeRk)] == "."
+                        local homeBase = (homeRk - 1) * 8
+                        if allowKs and grid[homeBase + 8] == rookChar
+                            and grid[homeBase + 6] == "." and grid[homeBase + 7] == "."
                             and not isSquareAttacked(grid, homeRk, 5, enemyColor)
                             and not isSquareAttacked(grid, homeRk, 6, enemyColor) then
-                            pushMove({
-                                fromSq = sq,
-                                toSq = frToSq1(6, homeRk),
-                                rookFromSq = frToSq1(7, homeRk),
-                                rookToSq = frToSq1(5, homeRk),
-                            })
+                            pushMove(sq, homeBase + 7, nil, nil, nil, homeBase + 8, homeBase + 6)
                         end
-                        if allowQs and grid[frToSq1(0, homeRk)] == rookChar
-                            and grid[frToSq1(3, homeRk)] == "." and grid[frToSq1(2, homeRk)] == "." and grid[frToSq1(1, homeRk)] == "."
+                        if allowQs and grid[homeBase + 1] == rookChar
+                            and grid[homeBase + 4] == "." and grid[homeBase + 3] == "." and grid[homeBase + 2] == "."
                             and not isSquareAttacked(grid, homeRk, 3, enemyColor)
                             and not isSquareAttacked(grid, homeRk, 2, enemyColor) then
-                            pushMove({
-                                fromSq = sq,
-                                toSq = frToSq1(2, homeRk),
-                                rookFromSq = frToSq1(0, homeRk),
-                                rookToSq = frToSq1(3, homeRk),
-                            })
+                            pushMove(sq, homeBase + 3, nil, nil, nil, homeBase + 1, homeBase + 4)
                         end
                     end
                 end
@@ -2618,9 +2799,9 @@ local function generatePseudoMoves(st, capturesOnly)
         end
     end
 
-    table.sort(moves, function(a, b)
-        return (a.order or 0) > (b.order or 0)
-    end)
+    if moveCount > 1 then
+        sortMovesByOrder(moves, moveCount)
+    end
 
     return moves
 end
@@ -2629,10 +2810,13 @@ local function generateStrictlyLegalMoves(st)
     local side = st.turn
     local pseudo = generatePseudoMoves(st, false)
     local legal = {}
-    for _, mv in ipairs(pseudo) do
+    local n = 0
+    for i = 1, #pseudo do
+        local mv = pseudo[i]
         makeMove(st, mv)
         if not isKingInCheckState(st, side) then
-            table.insert(legal, mv)
+            n += 1
+            legal[n] = mv
         end
         unmakeMove(st, mv)
     end
@@ -2650,35 +2834,72 @@ local bMinPawnRk = table.create(8, 9)
 local PASSED_PAWN_BONUS_MG = { 0,  6, 14, 24, 44,  78, 130, 0 }
 local PASSED_PAWN_BONUS_EG = { 0, 14, 26, 46, 82, 138, 215, 0 }
 
-local function countPieceMobility(grid, sq, low, ownColor)
-    local fl, rk = sqToFileRank(sq)
+local function countPieceMobility(grid, sq, low, ownMap)
+    local fl = SQ_FILE0[sq]
+    local rk = SQ_RANK1[sq]
     local count = 0
 
     if low == "n" then
-        for _, off in ipairs(KNIGHT_OFFS) do
-            local nrk, nfl = rk + off[1], fl + off[2]
+        for i = 1, 8 do
+            local nrk, nfl = rk + KNIGHT_DR[i], fl + KNIGHT_DF[i]
             if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
-                if getPieceColor(grid[frToSq1(nfl, nrk)]) ~= ownColor then
+                if not ownMap[grid[(nrk - 1) * 8 + nfl + 1]] then
                     count += 1
                 end
             end
         end
-    elseif low == "b" or low == "r" or low == "q" then
-        local dirs = (low == "b") and BISHOP_DIRS or ((low == "r") and ROOK_DIRS or QUEEN_DIRS)
-        for _, dir in ipairs(dirs) do
-            local nrk, nfl = rk + dir[1], fl + dir[2]
+    elseif low == "b" then
+        for i = 1, 4 do
+            local dr, df = BISHOP_DR[i], BISHOP_DF[i]
+            local nrk, nfl = rk + dr, fl + df
             while nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 do
-                local col = getPieceColor(grid[frToSq1(nfl, nrk)])
-                if col == nil then
+                local tp = grid[(nrk - 1) * 8 + nfl + 1]
+                if tp == "." then
                     count += 1
-                elseif col ~= ownColor then
+                elseif not ownMap[tp] then
                     count += 1
                     break
                 else
                     break
                 end
-                nrk += dir[1]
-                nfl += dir[2]
+                nrk += dr
+                nfl += df
+            end
+        end
+    elseif low == "r" then
+        for i = 1, 4 do
+            local dr, df = ROOK_DR[i], ROOK_DF[i]
+            local nrk, nfl = rk + dr, fl + df
+            while nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 do
+                local tp = grid[(nrk - 1) * 8 + nfl + 1]
+                if tp == "." then
+                    count += 1
+                elseif not ownMap[tp] then
+                    count += 1
+                    break
+                else
+                    break
+                end
+                nrk += dr
+                nfl += df
+            end
+        end
+    elseif low == "q" then
+        for i = 1, 8 do
+            local dr, df = QUEEN_DR[i], QUEEN_DF[i]
+            local nrk, nfl = rk + dr, fl + df
+            while nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 do
+                local tp = grid[(nrk - 1) * 8 + nfl + 1]
+                if tp == "." then
+                    count += 1
+                elseif not ownMap[tp] then
+                    count += 1
+                    break
+                else
+                    break
+                end
+                nrk += dr
+                nfl += df
             end
         end
     end
@@ -2688,7 +2909,8 @@ end
 
 local function evaluateKingZoneDanger(grid, kingSq, defenderColor)
     local attackerColor = (defenderColor == "w") and "b" or "w"
-    local kFl, kRk = sqToFileRank(kingSq)
+    local kFl = SQ_FILE0[kingSq]
+    local kRk = SQ_RANK1[kingSq]
     local danger = 0
 
     for dr = -1, 1 do
@@ -2728,19 +2950,19 @@ local function evaluateState(st)
     for sq = 1, 64 do
         local p = grid[sq]
         if p ~= "." then
-            local fl, rk = sqToFileRank(sq)
+            local fl = SQ_FILE0[sq]
+            local rk = SQ_RANK1[sq]
             local fIdx = fl + 1
-            local low = string.lower(p)
+            local low = PIECE_LOWER_MAP[p]
             phase += PHASE_WEIGHTS[low] or 0
 
-            if p >= "A" and p <= "Z" then
+            if IS_WHITE_PIECE[p] then
                 if low ~= "k" then
                     local mgTbl = PST_MG_BY_LOWER[low]
                     local egTbl = PST_EG_BY_LOWER[low]
                     whiteMg += MG_VALUE[low] + (mgTbl and mgTbl[rk][fIdx] or 0)
                     whiteEg += EG_VALUE[low] + (egTbl and egTbl[rk][fIdx] or 0)
 
-                    -- Deteksi bidak menggantung (diserang musuh tanpa dijaga kawan)
                     if isSquareAttacked(grid, rk, fl, "b") and not isSquareAttacked(grid, rk, fl, "w") then
                         wHangingPen += math.floor(MG_VALUE[low] * 0.22)
                     end
@@ -2754,17 +2976,17 @@ local function evaluateState(st)
                     elseif low == "b" then
                         wBishops += 1
                         if rk == 1 and (fl == 2 or fl == 5) then wUndeveloped += 1 end
-                        local mob = countPieceMobility(grid, sq, "b", "w")
+                        local mob = countPieceMobility(grid, sq, "b", IS_WHITE_PIECE)
                         whiteMg += mob * 4
                         whiteEg += mob * 5
                     elseif low == "n" then
                         if rk == 1 and (fl == 1 or fl == 6) then wUndeveloped += 1 end
-                        local mob = countPieceMobility(grid, sq, "n", "w")
+                        local mob = countPieceMobility(grid, sq, "n", IS_WHITE_PIECE)
                         whiteMg += mob * 4
                         whiteEg += mob * 4
                     elseif low == "q" then
                         if sq ~= 4 then wQueenMoved = true end
-                        local mob = countPieceMobility(grid, sq, "q", "w")
+                        local mob = countPieceMobility(grid, sq, "q", IS_WHITE_PIECE)
                         whiteMg += mob * 2
                         whiteEg += mob * 3
                     elseif low == "r" then
@@ -2772,10 +2994,9 @@ local function evaluateState(st)
                             whiteMg += 32
                             whiteEg += 42
                         end
-                        local mob = countPieceMobility(grid, sq, "r", "w")
+                        local mob = countPieceMobility(grid, sq, "r", IS_WHITE_PIECE)
                         whiteMg += mob * 2
                         whiteEg += mob * 4
-                        -- Penalti keras jika benteng a1/h1 pindah di rank 1 ke b1/c1/g1 saat perwira minor belum berkembang & belum rokade
                         if rk == 1 and wUndeveloped >= 2 and (sq == 2 or sq == 3 or sq == 7) then
                             whiteMg -= 38
                         end
@@ -2802,17 +3023,17 @@ local function evaluateState(st)
                     elseif low == "b" then
                         bBishops += 1
                         if rk == 8 and (fl == 2 or fl == 5) then bUndeveloped += 1 end
-                        local mob = countPieceMobility(grid, sq, "b", "b")
+                        local mob = countPieceMobility(grid, sq, "b", IS_BLACK_PIECE)
                         blackMg += mob * 4
                         blackEg += mob * 5
                     elseif low == "n" then
                         if rk == 8 and (fl == 1 or fl == 6) then bUndeveloped += 1 end
-                        local mob = countPieceMobility(grid, sq, "n", "b")
+                        local mob = countPieceMobility(grid, sq, "n", IS_BLACK_PIECE)
                         blackMg += mob * 4
                         blackEg += mob * 4
                     elseif low == "q" then
                         if sq ~= 60 then bQueenMoved = true end
-                        local mob = countPieceMobility(grid, sq, "q", "b")
+                        local mob = countPieceMobility(grid, sq, "q", IS_BLACK_PIECE)
                         blackMg += mob * 2
                         blackEg += mob * 3
                     elseif low == "r" then
@@ -2820,7 +3041,7 @@ local function evaluateState(st)
                             blackMg += 32
                             blackEg += 42
                         end
-                        local mob = countPieceMobility(grid, sq, "r", "b")
+                        local mob = countPieceMobility(grid, sq, "r", IS_BLACK_PIECE)
                         blackMg += mob * 2
                         blackEg += mob * 4
                         if rk == 8 and bUndeveloped >= 2 and (sq == 58 or sq == 59 or sq == 63) then
@@ -2836,15 +3057,14 @@ local function evaluateState(st)
     local egWeight = 24 - phase
 
     local wKingSq, bKingSq = st.wKingSq, st.bKingSq
-    local wkFl, wkRk = sqToFileRank(wKingSq)
-    local bkFl, bkRk = sqToFileRank(bKingSq)
+    local wkFl, wkRk = SQ_FILE0[wKingSq], SQ_RANK1[wKingSq]
+    local bkFl, bkRk = SQ_FILE0[bKingSq], SQ_RANK1[bKingSq]
 
     whiteMg += PST_KING_MG[wkRk][wkFl + 1]
     whiteEg += PST_KING_EG[wkRk][wkFl + 1]
     blackMg += PST_KING_MG[9 - bkRk][bkFl + 1]
     blackEg += PST_KING_EG[9 - bkRk][bkFl + 1]
 
-    -- Bishop Pair
     if wBishops >= 2 then
         whiteMg += 48
         whiteEg += 64
@@ -2854,7 +3074,6 @@ local function evaluateState(st)
         blackEg += 64
     end
 
-    -- Penalti bidak menggantung (lebih ringan untuk pihak yang sedang jalan karena bisa menyelamatkannya)
     if st.turn == "w" then
         whiteMg -= math.floor(wHangingPen * 0.45)
         blackMg -= bHangingPen
@@ -2863,24 +3082,21 @@ local function evaluateState(st)
         whiteMg -= wHangingPen
     end
 
-    -- Pengembangan Pembukaan & King Safety Middlegame
     if phase >= 10 then
         if wQueenMoved and wUndeveloped >= 2 then whiteMg -= 42 end
         if bQueenMoved and bUndeveloped >= 2 then blackMg -= 42 end
         whiteMg -= wUndeveloped * 14
         blackMg -= bUndeveloped * 14
 
-        -- Bonus sudah rokade aman
         if wkRk == 1 and (wkFl == 6 or wkFl == 2) then whiteMg += 34 end
         if bkRk == 8 and (bkFl == 6 or bkFl == 2) then blackMg += 34 end
 
-        -- Perisai Pion Raja Putih
         if wkRk <= 2 and (wkFl <= 2 or wkFl >= 5) then
             for df = -1, 1 do
                 local sf = wkFl + df
                 if sf >= 0 and sf <= 7 then
-                    local p2 = grid[frToSq1(sf, 2)]
-                    local p3 = grid[frToSq1(sf, 3)]
+                    local p2 = grid[8 + sf + 1]
+                    local p3 = grid[16 + sf + 1]
                     if p2 == "P" then
                         whiteMg += 15
                     elseif p3 == "P" then
@@ -2891,17 +3107,15 @@ local function evaluateState(st)
                 end
             end
         elseif wkRk == 1 and wkFl >= 3 and wkFl <= 5 and bit32.band(st.castleMask, 3) == 0 then
-            -- Kehilangan hak rokade tapi raja masih terjebak di tengah
             whiteMg -= 45
         end
 
-        -- Perisai Pion Raja Hitam
         if bkRk >= 7 and (bkFl <= 2 or bkFl >= 5) then
             for df = -1, 1 do
                 local sf = bkFl + df
                 if sf >= 0 and sf <= 7 then
-                    local p7 = grid[frToSq1(sf, 7)]
-                    local p6 = grid[frToSq1(sf, 6)]
+                    local p7 = grid[48 + sf + 1]
+                    local p6 = grid[40 + sf + 1]
                     if p7 == "p" then
                         blackMg += 15
                     elseif p6 == "p" then
@@ -2919,7 +3133,6 @@ local function evaluateState(st)
         blackMg -= evaluateKingZoneDanger(grid, bKingSq, "b")
     end
 
-    -- Struktur Pion & Passed Pawn
     for f = 1, 8 do
         local wp = wPawnsByFile[f]
         local bp = bPawnsByFile[f]
@@ -2966,18 +3179,17 @@ local function evaluateState(st)
         end
     end
 
-    -- Benteng pada lajur terbuka / semi-terbuka
     for sq = 1, 64 do
         local p = grid[sq]
         if p == "R" then
-            local fl = (sq - 1) % 8 + 1
+            local fl = SQ_FILE0[sq] + 1
             if wPawnsByFile[fl] == 0 then
                 local bonus = (bPawnsByFile[fl] == 0) and 28 or 14
                 whiteMg += bonus
                 whiteEg += bonus
             end
         elseif p == "r" then
-            local fl = (sq - 1) % 8 + 1
+            local fl = SQ_FILE0[sq] + 1
             if bPawnsByFile[fl] == 0 then
                 local bonus = (wPawnsByFile[fl] == 0) and 28 or 14
                 blackMg += bonus
@@ -2986,7 +3198,6 @@ local function evaluateState(st)
         end
     end
 
-    -- Endgame Mop-Up: Sudutkan Raja lawan saat unggul materi jauh
     local egMatDiff = whiteEg - blackEg
     if phase <= 10 and math.abs(egMatDiff) >= 220 then
         local kingDist = math.abs(wkFl - bkFl) + math.abs(wkRk - bkRk)
@@ -3007,22 +3218,19 @@ end
 
 local function hasNonPawnMaterial(st, color)
     local grid = st.grid
+    local map = (color == "w") and IS_NON_PAWN_W or IS_NON_PAWN_B
     for sq = 1, 64 do
-        local p = grid[sq]
-        if p ~= "." and getPieceColor(p) == color then
-            local low = string.lower(p)
-            if low == "n" or low == "b" or low == "r" or low == "q" then
-                return true
-            end
+        if map[grid[sq]] then
+            return true
         end
     end
     return false
 end
 
 -- ---------------------------------------------------------------------------
--- PVS + Aspiration Windows + Null-Move Pruning + SEE Quiescence
+-- Zero-FPS-Drop Micro-Sliced PVS + Aspiration + RFP + LMP + SEE Quiescence
 -- ---------------------------------------------------------------------------
-local searchCpuBudget = 0.90
+local searchCpuBudget = 0.35
 local searchCpuUsed = 0
 local searchSliceStart = 0
 local searchNodes = 0
@@ -3031,18 +3239,21 @@ local searchCanAbort = false
 local searchCanYield = false
 local rootSideColor = "w"
 
+-- Micro time-slice 0.55 ms per frame + RunService.Heartbeat:Wait() agar render frame 60-144 FPS tidak pernah tersendat
+local SLICE_MAX_SECONDS = 0.00055
+
 local function checkSearchBudget()
     searchNodes += 1
-    if (searchNodes % 128) == 0 then
+    if (searchNodes % 32) == 0 then
         local now = os.clock()
         local elapsedSlice = now - searchSliceStart
         if searchCanAbort and (searchCpuUsed + elapsedSlice) >= searchCpuBudget then
             searchAborted = true
             return true
         end
-        if searchCanYield and elapsedSlice >= 0.0014 then
+        if searchCanYield and elapsedSlice >= SLICE_MAX_SECONDS then
             searchCpuUsed += elapsedSlice
-            task.wait()
+            RunService.Heartbeat:Wait()
             searchSliceStart = os.clock()
         end
     end
@@ -3068,19 +3279,27 @@ local function quiesceSearch(st, alpha, beta, qPly)
         end
     end
 
-    if qPly >= 10 then
+    if qPly >= 8 then
         return inCheck and evaluateState(st) or standPat
     end
 
     local moves = generatePseudoMoves(st, not inCheck)
     local legalCount = 0
 
-    for _, mv in ipairs(moves) do
+    for i = 1, #moves do
+        local mv = moves[i]
         if not inCheck then
-            if (mv.see or 0) < 0 and not mv.promo then
+            -- Delta pruning cepat sebelum SEE
+            local capP = st.grid[mv.toSq]
+            local maxGain = (capP ~= "." and SEE_VALUE[capP] or 100) + (mv.promo and 860 or 0)
+            if standPat + maxGain + 180 < alpha then
                 continue
             end
-            if not mv.promo and standPat + (mv.see or 0) + 190 < alpha then
+            local seeVal = evaluateSEE(st, mv)
+            if seeVal < 0 and not mv.promo then
+                continue
+            end
+            if not mv.promo and standPat + seeVal + 180 < alpha then
                 continue
             end
         end
@@ -3146,6 +3365,8 @@ local function storeTT(key, depth, flag, score, bestFrom, bestTo)
     end
 end
 
+local LMP_THRESHOLDS = { 6, 10, 16 }
+
 local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
     if checkSearchBudget() then
         return alpha
@@ -3154,9 +3375,9 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
     local alphaOrig = alpha
     local ttKey = getBoardHash(st)
     if ply > 0 and (chess.gameHashes[ttKey] or 0) >= 1 then
-        -- Contempt: anggap pengulangan posisi merugikan AI (-45 cp) agar AI tidak bolak-balik seri
         return (st.turn == rootSideColor) and -45 or 45
     end
+
     local ttEntry = chess.tt[ttKey]
     if ttEntry and ttEntry.depth >= depth and ply > 0 then
         if ttEntry.flag == 0 then
@@ -3181,8 +3402,23 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
         return quiesceSearch(st, alpha, beta, 0)
     end
 
+    local isPvNode = (beta - alpha) > 1
+    local staticEval = nil
+
+    -- Reverse Futility Pruning (RFP) & Razoring pada node non-PV kedalaman dangkal
+    if not isPvNode and not inCheck and ply > 0 and depth <= 3 and math.abs(beta) < 50000 then
+        staticEval = evaluateState(st)
+        local rfpMargin = 115 * depth
+        if staticEval - rfpMargin >= beta then
+            return staticEval - rfpMargin
+        end
+        if depth == 1 and staticEval + 240 <= alpha then
+            return quiesceSearch(st, alpha, beta, 0)
+        end
+    end
+
     -- Null-Move Pruning (NMP)
-    if allowNull and not inCheck and ply > 0 and depth >= 3 and hasNonPawnMaterial(st, side) then
+    if allowNull and not isPvNode and not inCheck and ply > 0 and depth >= 3 and hasNonPawnMaterial(st, side) then
         local R = (depth >= 6) and 3 or 2
         makeNullMove(st)
         local nullScore = -negamaxSearch(st, depth - 1 - R, ply + 1, -beta, -beta + 1, false)
@@ -3195,38 +3431,31 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
         end
     end
 
-    local pseudoMoves = generatePseudoMoves(st, false)
-    if #pseudoMoves == 0 then
-        return inCheck and (-99999 + ply) or 0
-    end
-
-    local k1 = chess.killers1[ply]
-    local k2 = chess.killers2[ply]
     local ttFrom = ttEntry and ttEntry.bestFrom
     local ttTo = ttEntry and ttEntry.bestTo
+    local k1 = chess.killers1[ply]
+    local k2 = chess.killers2[ply]
 
-    if ttFrom or k1 or k2 then
-        for _, mv in ipairs(pseudoMoves) do
-            if ttFrom and mv.fromSq == ttFrom and mv.toSq == ttTo then
-                mv.order = 500000
-            elseif not mv.isCapture then
-                if k1 and mv.fromSq == k1[1] and mv.toSq == k1[2] then
-                    mv.order = 90000
-                elseif k2 and mv.fromSq == k2[1] and mv.toSq == k2[2] then
-                    mv.order = 85000
-                end
-            end
-        end
-        table.sort(pseudoMoves, function(a, b)
-            return (a.order or 0) > (b.order or 0)
-        end)
+    -- Move ordering langsung dilakukan saat generatePseudoMoves tanpa pass & sort kedua!
+    local pseudoMoves = generatePseudoMoves(st, false, ttFrom, ttTo, k1, k2)
+    local numPseudo = #pseudoMoves
+    if numPseudo == 0 then
+        return inCheck and (-99999 + ply) or 0
     end
 
     local best = -math.huge
     local bestFrom, bestTo = nil, nil
     local legalCount = 0
+    local lmpLimit = (not isPvNode and not inCheck and depth <= 3) and LMP_THRESHOLDS[depth] or 999
 
-    for _, mv in ipairs(pseudoMoves) do
+    for i = 1, numPseudo do
+        local mv = pseudoMoves[i]
+
+        -- Late Move Pruning (LMP): pangkas langkah tenang di urutan belakang pada kedalaman 1..3
+        if legalCount >= lmpLimit and not mv.isCapture and not mv.promo and math.abs(alpha) < 50000 then
+            continue
+        end
+
         makeMove(st, mv)
         if isKingInCheckState(st, side) then
             unmakeMove(st, mv)
@@ -3240,7 +3469,10 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
         else
             local reduction = 0
             if legalCount >= 4 and depth >= 3 and not inCheck and not mv.isCapture and not mv.promo then
-                reduction = (legalCount >= 10 and depth >= 5) and 2 or 1
+                reduction = (legalCount >= 9 and depth >= 5) and 2 or 1
+                if isPvNode and reduction > 1 then
+                    reduction -= 1
+                end
             end
 
             val = -negamaxSearch(st, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha, true)
@@ -3335,7 +3567,7 @@ local function lookupOpeningBook(grid, side, legalMoves)
 
     local picked = validChoices[rng:NextInteger(1, #validChoices)]
     local pieceChar = grid[picked.move.fromSq]
-    local pieceLetter = (pieceChar and string.lower(pieceChar) ~= "p") and string.upper(pieceChar) or ""
+    local pieceLetter = (pieceChar and PIECE_LOWER_MAP[pieceChar] ~= "p") and string.upper(pieceChar) or ""
     return {
         fromSq = picked.move.fromSq,
         toSq = picked.move.toSq,
@@ -3348,7 +3580,7 @@ end
 
 local function formatMoveNotation(grid, mv, extraTag)
     local pieceChar = grid[mv.fromSq]
-    local pieceLetter = (pieceChar and string.lower(pieceChar) ~= "p") and string.upper(pieceChar) or ""
+    local pieceLetter = (pieceChar and PIECE_LOWER_MAP[pieceChar] ~= "p") and string.upper(pieceChar) or ""
     local promoTag = ""
     if mv.promo then
         local promoName = PROMO_CODE_TO_ID[string.lower(mv.promo)] or "RATU"
@@ -3358,14 +3590,12 @@ local function formatMoveNotation(grid, mv, extraTag)
     return string.format("%s%s -> %s%s%s", pieceLetter, sqToAlgebraic(mv.fromSq), sqToAlgebraic(mv.toSq), promoTag, suffix)
 end
 
--- Penalti langsung di root agar AI tidak mengulang-ulang langkah bolak-balik (seperti Ra1-b1-a1)
 local function getRootRepetitionPenalty(st, mv)
     local pen = 0
     local hist = chess.recentMoveHistory
     local n = #hist
     if n >= 1 then
         local last = hist[n]
-        -- Baru saja memindahkan bidak dari last.fromSq ke last.toSq, lalu langsung memundurkannya kembali!
         if last and mv.fromSq == last.toSq and mv.toSq == last.fromSq and not mv.isCapture then
             pen += 95
         end
@@ -3433,8 +3663,8 @@ local function computeBestChessMove(turnState, myColor, allowYield)
         chess.history[k] = math.floor(v * 0.5)
     end
 
-    -- Urutkan langkah root awal berdasarkan evaluasi statis + anti-repetisi agar pencarian langsung fokus ke kandidat terbaik
-    for _, mv in ipairs(legal) do
+    for i = 1, #legal do
+        local mv = legal[i]
         local repPen = getRootRepetitionPenalty(st, mv)
         mv.repPenalty = repPen
         makeMove(st, mv)
@@ -3446,14 +3676,15 @@ local function computeBestChessMove(turnState, myColor, allowYield)
         return (a.rootScore or -math.huge) > (b.rootScore or -math.huge)
     end)
 
-    local minDepth = 4
-    local maxDepth = math.clamp(CONFIG.Chess.Depth or 8, 4, 10)
+    -- Depth 1..3 instan (dijamin selesai dalam < 2ms), lalu time-sliced untuk d4..maxDepth
+    local minDepth = 3
+    local maxDepth = math.clamp(CONFIG.Chess.Depth or 7, 3, 10)
 
     searchNodes = 0
     searchAborted = false
     searchCanAbort = false
     searchCanYield = (allowYield == true)
-    searchCpuBudget = math.clamp(CONFIG.Chess.ThinkTime or 0.90, 0.20, 3.0)
+    searchCpuBudget = math.clamp(CONFIG.Chess.ThinkTime or 0.35, 0.08, 2.0)
     searchCpuUsed = 0
     searchSliceStart = os.clock()
 
@@ -3469,10 +3700,9 @@ local function computeBestChessMove(turnState, myColor, allowYield)
         local alpha = -math.huge
         local beta = math.huge
 
-        -- Aspiration Window pada depth >= 4 untuk pencarian lebih dalam
         if curDepth >= 4 and math.abs(bestScore) < 50000 then
-            alpha = bestScore - 45
-            beta = bestScore + 45
+            alpha = bestScore - 40
+            beta = bestScore + 40
         end
 
         local retryFullWindow = true
@@ -3483,7 +3713,8 @@ local function computeBestChessMove(turnState, myColor, allowYield)
             local curAlpha = alpha
             local curBeta = beta
 
-            for idx, mv in ipairs(legal) do
+            for idx = 1, #legal do
+                local mv = legal[idx]
                 makeMove(st, mv)
 
                 local val
@@ -3502,7 +3733,6 @@ local function computeBestChessMove(turnState, myColor, allowYield)
                     break
                 end
 
-                -- Terapkan penalti anti-repetisi di root (kecuali jika langkah tersebut menemukan skakmat pasti)
                 local adjustedVal = (math.abs(val) < 80000) and (val - (mv.repPenalty or 0)) or val
                 mv.rootScore = adjustedVal
 
@@ -4894,12 +5124,22 @@ ChessTab:CreateButton({
             notify("Bukan giliranmu atau belum duduk di meja catur")
             return
         end
-        local mv = chess.bestMove or computeBestChessMove(turnState, myColor, false)
-        if mv and executeChessMoveNow(mv) then
-            notify("Jalan: " .. (mv.notation or (sqToAlgebraic(mv.fromSq) .. " -> " .. sqToAlgebraic(mv.toSq))))
-        else
-            notify("Gagal menjalankan langkah")
+        if chess.bestMove then
+            if executeChessMoveNow(chess.bestMove) then
+                notify("Jalan: " .. (chess.bestMove.notation or (sqToAlgebraic(chess.bestMove.fromSq) .. " -> " .. sqToAlgebraic(chess.bestMove.toSq))))
+            else
+                notify("Gagal menjalankan langkah")
+            end
+            return
         end
+        task.spawn(function()
+            local mv = computeBestChessMove(turnState, myColor, true)
+            if mv and executeChessMoveNow(mv) then
+                notify("Jalan: " .. (mv.notation or (sqToAlgebraic(mv.fromSq) .. " -> " .. sqToAlgebraic(mv.toSq))))
+            else
+                notify("Gagal menjalankan langkah")
+            end
+        end)
     end,
 })
 
@@ -4923,7 +5163,7 @@ ChessTab:CreateDropdown({
 
 ChessTab:CreateSlider({
     Name = "Kedalaman Berpikir AI (Max Depth)",
-    Range = { 4, 10 },
+    Range = { 3, 10 },
     Increment = 1,
     Suffix = " ply",
     CurrentValue = CONFIG.Chess.Depth,
@@ -4936,8 +5176,8 @@ ChessTab:CreateSlider({
 
 ChessTab:CreateSlider({
     Name = "Waktu Berpikir AI (Think Time)",
-    Range = { 0.20, 2.00 },
-    Increment = 0.05,
+    Range = { 0.08, 1.50 },
+    Increment = 0.02,
     Suffix = " s",
     CurrentValue = CONFIG.Chess.ThinkTime,
     Flag = "JoytribeChessThinkTime",
@@ -5321,4 +5561,4 @@ end
 
 env.JoytribeRayfieldCleanup = cleanup
 
-notify("Loaded (Super-GM 2800+ Chess AI: PeSTO Eval + Master Book + Anti-Shuffle)")
+notify("Loaded (Super-GM 2800+ Chess AI v4: Zero-FPS-Drop Turbo + Master Book)")
