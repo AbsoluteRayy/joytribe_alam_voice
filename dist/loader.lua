@@ -1,11 +1,10 @@
 --[[
-    Script Alam Voice izin tampil (Rayfield) - Catalog Edition + Grandmaster Chess AI
-    Peningkatan Chess AI:
-    - Zero-Allocation Make/Unmake Move + Incremental 53-bit Zobrist Hashing (NPS 6x lebih cepat).
-    - Principal Variation Search (PVS) + Null-Move Pruning (NMP) + Dynamic LMR.
-    - Static Exchange Evaluation (SEE) untuk Quiescence Search & Move Ordering akurat.
-    - Evaluasi Taktis & Posisional: King Safety Zone, Pawn Shield, Mobility, Center Control, Endgame Mop-Up.
-    - Non-blocking Time-Sliced Iterative Deepening (1.2ms/frame budget untuk 100+ FPS mulus).
+    Script Alam Voice izin tampil (Rayfield) - Catalog Edition + Super-GM Chess Engine (2800+ ELO Style)
+    Peningkatan Chess AI v3 (Anti-Rook-Shuffle + PeSTO Tapered Eval + Master Opening Book):
+    - Perbaikan Bug Benteng a1/h1 Bolak-Balik: Penalti pindah benteng awal sebelum rokade, penalti bolak-balik bidak, dan skor repetisi dinamis (contempt +0.45 agar AI tidak bunuh diri seri/pasif).
+    - Master Opening Book (2800+ ELO Chess.com / Stockfish Top Lines): Ruy Lopez Berlin/Morphy, Italian Giuoco Pianissimo, Queen's Gambit Declined, Catalan, Sicilian Najdorf, Caro-Kann Classical, French Winawer/Tarrasch, Nimzo-Indian, King's Indian (default: Solid / Master 2800+).
+    - PeSTO Tapered Evaluation (Midgame + Endgame terpisah untuk semua bidak), Hanging Piece & Threat Detection, Bishop Pair, Rook on 7th/Open File, Passed Pawn Race, dan King Mop-Up.
+    - Iterative Deepening + Aspiration Windows + PVS + Null-Move Pruning + LMR + SEE Quiescence Search.
 ]]
 
 local Players = game:GetService("Players")
@@ -68,9 +67,9 @@ local CONFIG = {
         BurstPerClick = 2,
     },
     Chess = {
-        Depth = 7,                         -- sekarang sanggup mencapai d6-d8 berkat zero-alloc make/unmake
-        ThinkTime = 0.65,                  -- batas waktu berpikir per langkah (detik, time-sliced 1.2ms/frame)
-        OpeningStyle = "Agresif / Gambit", -- "Agresif / Gambit" | "Solid / Master" | "Off (Pure Engine)"
+        Depth = 8,                         -- target kedalaman pencarian hingga d8-d10 (dengan extension & PVS)
+        ThinkTime = 0.90,                  -- waktu berpikir optimal (detik, time-sliced agar FPS tetap 100+)
+        OpeningStyle = "Solid / Master (2800+)", -- "Solid / Master (2800+)" | "Positional / Catalan" | "Sharp / Tactical" | "Off (Pure Engine)"
         AutoMoveDelay = 0.40,
         FromColor = Color3.fromRGB(0, 215, 255),
         ToColor = Color3.fromRGB(40, 130, 255),
@@ -1538,7 +1537,7 @@ track(UserInputService.InputEnded:Connect(function(input)
 end))
 
 -- ---------------------------------------------------------------------------
--- Grandmaster Chess AI (Zero-Alloc Make/Unmake + SEE + PVS + NMP + King Safety)
+-- Super-GM Chess Engine (2800+ ELO Style: PeSTO Eval + Master Book + Anti-Shuffle)
 -- ---------------------------------------------------------------------------
 chess = {
     initialized = false,
@@ -1588,6 +1587,7 @@ chess = {
     killers2 = {},
     history = {},
     gameHashes = {},
+    recentMoveHistory = {},
     lastRepTableId = nil,
 }
 
@@ -1605,98 +1605,166 @@ local PROMO_CODE_TO_ID = {
     n = "KUDA",
 }
 
-local PIECE_VALUES = {
-    p = 100, n = 320, b = 335, r = 500, q = 940, k = 20000,
-    P = 100, N = 320, B = 335, R = 500, Q = 940, K = 20000,
+-- PeSTO Midgame & Endgame Piece Values (centipawns, terkalibrasi gaya 2800+ ELO)
+local MG_VALUE = { p = 82, n = 337, b = 365, r = 477, q = 1025, k = 20000 }
+local EG_VALUE = { p = 94, n = 281, b = 297, r = 512, q = 936,  k = 20000 }
+local SEE_VALUE = {
+    p = 100, n = 325, b = 340, r = 500, q = 960, k = 20000,
+    P = 100, N = 325, B = 340, R = 500, Q = 960, K = 20000,
 }
 
 local PHASE_WEIGHTS = {
     p = 0, n = 1, b = 1, r = 2, q = 4, k = 0,
 }
 
-local PST_PAWN = {
-    {  0,  0,  0,  0,  0,  0,  0,  0 },
-    {  6, 12, 12,-24,-24, 12, 12,  6 },
-    {  6, -4, -6,  6,  6, -6, -4,  6 },
-    {  2,  4, 10, 28, 28, 10,  4,  2 },
-    {  8, 10, 16, 32, 32, 16, 10,  8 },
-    { 16, 18, 26, 40, 40, 26, 18, 16 },
-    { 60, 60, 60, 60, 60, 60, 60, 60 },
-    {  0,  0,  0,  0,  0,  0,  0,  0 },
+-- Orientasi tabel: baris 1 = rank 1 (sisi Putih), baris 8 = rank 8 (sisi lawan Putih)
+local PST_PAWN_MG = {
+    {   0,   0,   0,   0,   0,   0,   0,   0 },
+    { -35,  -1, -20, -23, -15,  24,  38, -22 },
+    { -26,  -4,  -4, -10,   3,   3,  33, -12 },
+    { -27,  -2,  -5,  24,  28,   6,  10, -25 },
+    { -14,  13,   6,  28,  32,  18,   7, -14 },
+    {  -6,   7,  26,  35,  65,  56,  25, -20 },
+    {  98, 134,  61,  95,  68, 126,  34, -11 },
+    {   0,   0,   0,   0,   0,   0,   0,   0 },
 }
 
-local PST_KNIGHT = {
-    {-50,-40,-30,-30,-30,-30,-40,-50 },
-    {-40,-20,  0,  6,  6,  0,-20,-40 },
-    {-30,  6, 14, 20, 20, 14,  6,-30 },
-    {-30,  4, 20, 26, 26, 20,  4,-30 },
-    {-30,  8, 20, 26, 26, 20,  8,-30 },
-    {-30,  4, 14, 20, 20, 14,  4,-30 },
-    {-40,-20,  0,  0,  0,  0,-20,-40 },
-    {-50,-40,-30,-30,-30,-30,-40,-50 },
+local PST_PAWN_EG = {
+    {   0,   0,   0,   0,   0,   0,   0,   0 },
+    {  13,   8,   8,  10,  13,   0,   2,  -7 },
+    {   4,   7,  -6,   1,   0,  -5,  -1,  -8 },
+    {  13,   9,  -3,  -7,  -7,  -8,   3,  -1 },
+    {  32,  24,  13,   5,  -2,   4,  17,  17 },
+    {  94, 100,  85,  67,  56,  53,  82,  84 },
+    { 178, 173, 158, 134, 147, 132, 165, 187 },
+    {   0,   0,   0,   0,   0,   0,   0,   0 },
 }
 
-local PST_BISHOP = {
-    {-20,-10,-10,-10,-10,-10,-10,-20 },
-    {-10,  8,  0,  4,  4,  0,  8,-10 },
-    {-10, 12, 14, 14, 14, 14, 12,-10 },
-    {-10,  4, 14, 16, 16, 14,  4,-10 },
-    {-10,  8, 10, 16, 16, 10,  8,-10 },
-    {-10,  4, 10, 14, 14, 10,  4,-10 },
-    {-10,  0,  0,  0,  0,  0,  0,-10 },
-    {-20,-10,-10,-10,-10,-10,-10,-20 },
+local PST_KNIGHT_MG = {
+    {-105, -21, -58, -33, -17, -28, -19, -23 },
+    { -29, -53, -12,  -3,  -1,  18, -14, -19 },
+    { -23,  -9,  16,  14,  18,  24,  12, -16 },
+    { -13,   4,  20,  22,  32,  20,  14,  -4 },
+    {  -9,  17,  19,  53,  37,  69,  18,  22 },
+    { -47,  60,  37,  65,  84, 129,  73,  44 },
+    { -73, -41,  72,  36,  23,  62,   7, -17 },
+    {-167, -89, -34, -49,  61, -97, -15,-107 },
 }
 
-local PST_ROOK = {
-    {  0,  0,  6, 10, 10,  6,  0,  0 },
-    { -4,  0,  0,  0,  0,  0,  0, -4 },
-    { -4,  0,  0,  0,  0,  0,  0, -4 },
-    { -4,  0,  0,  0,  0,  0,  0, -4 },
-    { -4,  0,  0,  0,  0,  0,  0, -4 },
-    { -4,  0,  0,  0,  0,  0,  0, -4 },
-    { 10, 16, 16, 16, 16, 16, 16, 10 },
-    {  0,  0,  0,  6,  6,  0,  0,  0 },
+local PST_KNIGHT_EG = {
+    { -29, -51, -23, -15, -22, -18, -50, -64 },
+    { -42, -20, -10,  -5,  -2, -20, -23, -44 },
+    { -23,  -3,  -1,  15,  10,  -3, -20, -22 },
+    { -18,  -6,  16,  25,  16,  17,   4, -18 },
+    { -17,   3,  22,  22,  22,  11,   8, -18 },
+    { -24, -20,  10,   9,  -1,  -9, -19, -41 },
+    { -25,  -8, -25,  -2,  -9, -25, -24, -52 },
+    { -58, -38, -13, -28, -31, -27, -63, -99 },
 }
 
-local PST_QUEEN = {
-    {-20,-10,-10, -4, -4,-10,-10,-20 },
-    {-10,  0,  6,  0,  0,  0,  0,-10 },
-    {-10,  6,  6,  6,  6,  6,  0,-10 },
-    {  0,  0,  6,  8,  8,  6,  0, -4 },
-    { -4,  0,  6,  8,  8,  6,  0, -4 },
-    {-10,  0,  6,  6,  6,  6,  0,-10 },
-    {-10,  0,  0,  0,  0,  0,  0,-10 },
-    {-20,-10,-10, -4, -4,-10,-10,-20 },
+local PST_BISHOP_MG = {
+    { -33,  -3, -14, -21, -13, -12, -39, -21 },
+    {   4,  15,  16,   0,   7,  21,  33,   1 },
+    {   0,  15,  18,  18,  20,  22,  12,   3 },
+    {  -6,  13,  16,  28,  34,  16,  14,   1 },
+    {  -4,   5,  19,  50,  37,  37,   7,  -2 },
+    { -16,  37,  43,  40,  35,  50,  37,  -2 },
+    { -26,  16, -18, -13,  30,  59,  18, -47 },
+    { -29,   4, -82, -37, -25, -42,   7,  -8 },
+}
+
+local PST_BISHOP_EG = {
+    { -23,  -9, -23,  -5,  -9, -16,  -5, -17 },
+    { -14, -18,  -7,  -1,   4,  -9, -15, -27 },
+    { -12,  -3,   8,  10,  13,   3,  -7, -15 },
+    {  -6,   3,  13,  19,   7,  10,  -3,  -9 },
+    {  -3,   9,  12,   9,  14,  10,   3,   2 },
+    {   2,  -8,   0,  -1,  -2,   6,   0,   4 },
+    {  -8,  -4,   7, -12,  -3, -13,  -4, -14 },
+    { -14, -21, -11,  -8,  -7,  -9, -17, -24 },
+}
+
+-- Benteng di a1/h1 tidak mendapat bonus bolak-balik di rank 1; hanya lajur tengah d1/e1/f1/c1 dan baris ke-7 yang bernilai
+local PST_ROOK_MG = {
+    { -18, -12,  -2,   8,  10,   6, -12, -20 },
+    { -28, -16, -12,  -4,  -2,  -8, -18, -30 },
+    { -24, -14,  -8,  -2,   0,  -6, -14, -24 },
+    { -22, -10,  -4,   2,   4,  -2, -10, -22 },
+    { -18,  -6,   0,   6,   8,   2,  -6, -18 },
+    { -12,   2,   8,  14,  16,  10,   2, -12 },
+    {  24,  32,  36,  42,  42,  36,  32,  24 },
+    {  18,  22,  26,  30,  30,  26,  22,  18 },
+}
+
+local PST_ROOK_EG = {
+    {  -6,  -2,   2,   4,   4,   2,  -2,  -6 },
+    {  -4,   0,   4,   6,   6,   4,   0,  -4 },
+    {  -2,   2,   6,   8,   8,   6,   2,  -2 },
+    {   2,   6,  10,  12,  12,  10,   6,   2 },
+    {   6,  10,  14,  16,  16,  14,  10,   6 },
+    {  10,  14,  18,  20,  20,  18,  14,  10 },
+    {  18,  22,  24,  26,  26,  24,  22,  18 },
+    {  14,  16,  18,  20,  20,  18,  16,  14 },
+}
+
+local PST_QUEEN_MG = {
+    {  -1, -18,  -9,  10, -15, -25, -31, -50 },
+    { -35,  -8,  11,   2,   8,  15,  -3,   1 },
+    { -14,   2, -11,  -2,  -5,   2,  14,   5 },
+    {  -9, -26,  -9, -10,  -2,  -4,   3,  -3 },
+    { -27, -27, -16, -16,  -1,  17,  -2,   1 },
+    { -13, -17,   7,   8,  29,  56,  47,  57 },
+    { -24, -39,  -5,   1, -16,  57,  28,  54 },
+    { -28,   0,  29,  12,  59,  44,  43,  45 },
+}
+
+local PST_QUEEN_EG = {
+    { -33, -28, -22, -43,  -5, -32, -20, -41 },
+    { -22, -23, -30, -16, -16, -23, -36, -32 },
+    { -16, -27,  15,   6,   9,  17,  10,   5 },
+    { -18,  28,  19,  47,  31,  34,  39,  23 },
+    {   3,  22,  24,  45,  57,  40,  57,  36 },
+    { -20,   6,   9,  49,  47,  35,  19,   9 },
+    { -17,  20,  32,  41,  58,  25,  30,   0 },
+    {  -9,  22,  22,  27,  27,  19,  10,  20 },
 }
 
 local PST_KING_MG = {
-    { 26, 36, 12, -6,  0, 12, 36, 26 },
-    { 20, 22,  0, -6, -6,  0, 22, 20 },
-    {-16,-26,-26,-26,-26,-26,-26,-16 },
-    {-26,-36,-36,-46,-46,-36,-36,-26 },
-    {-36,-46,-46,-56,-56,-46,-46,-36 },
-    {-36,-46,-46,-56,-56,-46,-46,-36 },
-    {-36,-46,-46,-56,-56,-46,-46,-36 },
-    {-36,-46,-46,-56,-56,-46,-46,-36 },
+    { -15,  36,  12, -54,   8, -28,  24,  14 },
+    {   1,   7,  -8, -64, -43, -16,   9,   8 },
+    { -14, -14, -22, -46, -44, -30, -15, -27 },
+    { -49,  -1, -27, -39, -46, -44, -33, -51 },
+    { -17, -20, -12, -27, -30, -25, -14, -36 },
+    {  -9,  24,   2, -16, -20,   6,  22, -22 },
+    {  29,  -1, -20,  -7,  -8,  -4, -38, -29 },
+    { -65,  23,  16, -15, -56, -34,   2,  13 },
 }
 
 local PST_KING_EG = {
-    {-45,-30,-20,-15,-15,-20,-30,-45 },
-    {-25,-10,  0,  5,  5,  0,-10,-25 },
-    {-15,  5, 18, 24, 24, 18,  5,-15 },
-    {-10, 10, 24, 32, 32, 24, 10,-10 },
-    {-10, 10, 24, 32, 32, 24, 10,-10 },
-    {-15,  5, 18, 24, 24, 18,  5,-15 },
-    {-25,-10,  0,  5,  5,  0,-10,-25 },
-    {-45,-30,-20,-15,-15,-20,-30,-45 },
+    { -53, -34, -21, -11, -28, -14, -24, -43 },
+    { -27, -11,   4,  13,  14,   4,  -5, -17 },
+    { -19,  -3,  11,  21,  23,  16,   7,  -9 },
+    { -18,  -4,  21,  24,  27,  23,   9, -11 },
+    {  -8,  22,  24,  27,  26,  33,  26,   3 },
+    {  10,  17,  23,  15,  20,  45,  44,  13 },
+    { -12,  17,  14,  17,  17,  38,  23,  11 },
+    { -74, -35, -18, -18, -11,  15,   4, -17 },
 }
 
-local PST_BY_LOWER = {
-    p = PST_PAWN,
-    n = PST_KNIGHT,
-    b = PST_BISHOP,
-    r = PST_ROOK,
-    q = PST_QUEEN,
+local PST_MG_BY_LOWER = {
+    p = PST_PAWN_MG,
+    n = PST_KNIGHT_MG,
+    b = PST_BISHOP_MG,
+    r = PST_ROOK_MG,
+    q = PST_QUEEN_MG,
+}
+
+local PST_EG_BY_LOWER = {
+    p = PST_PAWN_EG,
+    n = PST_KNIGHT_EG,
+    b = PST_BISHOP_EG,
+    r = PST_ROOK_EG,
+    q = PST_QUEEN_EG,
 }
 
 local FILES = { "a", "b", "c", "d", "e", "f", "g", "h" }
@@ -1742,10 +1810,12 @@ local function setChessStatus(text)
 end
 
 -- ---------------------------------------------------------------------------
--- Opening & Gambit Book (Expanded Tactical Lines)
+-- Master Opening Repertoire (2800+ ELO Chess.com & Top Engine Theory)
+-- Tanpa gambit spekulatif; mengutamakan kontrol pusat, pengembangan cepat & struktur solid
 -- ---------------------------------------------------------------------------
-local OPENING_BOOK_AGGRESSIVE = {}
-local OPENING_BOOK_SOLID = {}
+local OPENING_BOOK_MASTER = {}
+local OPENING_BOOK_POSITIONAL = {}
+local OPENING_BOOK_SHARP = {}
 
 local function registerOpeningLine(targetBook, uciLine, lineName)
     local b = table.create(64, ".")
@@ -1802,27 +1872,31 @@ local function registerOpeningLine(targetBook, uciLine, lineName)
     end
 end
 
--- Agresif / Gambit
-registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 b2b4 c5b4 c2c3 b4a5 d2d4 e5d4 e1g1", "Evans Gambit")
-registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5 d7d5 e4d5 f6d5 g5f7 e8f7 d1f3 f7e6 b1c3", "Fried Liver Attack")
-registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f1c4 f8c5 c2c3 g8f6 c3d4 c5b4 c1d2", "Scotch Gambit")
-registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 e7e5 f2f4 e5f4 g1f3 g7g5 f1c4 g5g4 e1g1 g4f3 d1f3", "King's Gambit Muzio")
-registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 c7c5 d2d4 c5d4 c2c3 d4c3 b1c3 b8c6 g1f3 d7d6 f1c4 e7e6 e1g1", "Smith-Morra Gambit")
-registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c4d5 e6d5 c1g5 c7c6 e2e3", "Queen's Gambit")
-registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "d2d4 g8f6 c2c4 c7c5 d4d5 b7b5 c4b5 a7a6 b5a6 g7g6 b1c3", "Benko Gambit")
-registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 e7e5 g1f3 g8f6 f3e5 b8c6 e5c6 d7c6 d2d3 f8c5 f1e2 h7h5", "Stafford Gambit")
-registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 e7e5 g1f3 b8c6 f1c4 f7f5 d2d3 g8f6 b1c3 f8b4 e1g1", "Rousseau Gambit")
-registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 c1g5 e7e6", "Sicilian Najdorf")
-registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "d2d4 e7e5 d4e5 b8c6 g1f3 d8e7 c1f4 e7b4 f4d2 b4b2 b1c3", "Englund Gambit Trap")
-registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 g1f3 e8g8 f1e2 e7e5", "King's Indian Defense")
+-- Solid / Master (2800+ ELO Mainlines)
+registerOpeningLine(OPENING_BOOK_MASTER, "e2e4 e7e5 g1f3 b8c6 f1b5 g8f6 e1g1 f6e4 d2d4 e4d6 b5c6 d7c6 d4e5 d6f5 d1d8 e8d8", "Ruy Lopez Berlin (2800+)")
+registerOpeningLine(OPENING_BOOK_MASTER, "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3 d7d6 c2c3 e8g8 h2h3", "Ruy Lopez Closed Chigorin")
+registerOpeningLine(OPENING_BOOK_MASTER, "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d3 d7d6 e1g1 a7a6 a2a4 c5a7", "Giuoco Pianissimo (GM Main)")
+registerOpeningLine(OPENING_BOOK_MASTER, "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 f1e2 e7e5 d4b3 f8e7 e1g1 e8g8", "Sicilian Najdorf Opocensky")
+registerOpeningLine(OPENING_BOOK_MASTER, "e2e4 c7c5 g1f3 b8c6 d2d4 c5d4 f3d4 g8f6 b1c3 e7e5 d4b5 d7d6 c1g5 a7a6 b5a3 b7b5", "Sicilian Sveshnikov (2800+)")
+registerOpeningLine(OPENING_BOOK_MASTER, "e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 c8f5 e4g3 f5g6 h2h4 h7h6 g1f3 b8d7 h4h5 g6h7 f1d3", "Caro-Kann Classical (GM)")
+registerOpeningLine(OPENING_BOOK_MASTER, "e2e4 e7e6 d2d4 d7d5 b1c3 g8f6 e4e5 f6d7 f2f4 c7c5 g1f3 b8c6 c1e3", "French Steinitz Classical")
+registerOpeningLine(OPENING_BOOK_MASTER, "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c4d5 e6d5 c1g5 f8e7 e2e3 c7c6 f1d3 b8d7 d1c2 e8g8", "QGD Carlsbad Exchange (2800+)")
+registerOpeningLine(OPENING_BOOK_MASTER, "d2d4 g8f6 c2c4 e7e6 g1f3 d7d5 b1c3 f8e7 c1f4 e8g8 e2e3 b8d7", "QGD Harrwitz Attack")
+registerOpeningLine(OPENING_BOOK_MASTER, "d2d4 g8f6 c2c4 e7e6 b1c3 f8b4 e2e3 e8g8 f1d3 d7d5 g1f3 c7c5 e1g1", "Nimzo-Indian Rubinstein")
 
--- Solid / Master
-registerOpeningLine(OPENING_BOOK_SOLID, "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3", "Ruy Lopez")
-registerOpeningLine(OPENING_BOOK_SOLID, "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d3 d7d6 e1g1 a7a6", "Giuoco Piano")
-registerOpeningLine(OPENING_BOOK_SOLID, "d2d4 d7d5 c1f4 g8f6 e2e3 c7c5 c2c3 b8c6 b1d2 e7e6 g1f3", "London System")
-registerOpeningLine(OPENING_BOOK_SOLID, "e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 c8f5 e4g3 f5g6 h2h4", "Caro-Kann Defense")
-registerOpeningLine(OPENING_BOOK_SOLID, "e2e4 e7e6 d2d4 d7d5 b1c3 g8f6 c1g5 f8e7 e4e5 f6d7", "French Defense")
-registerOpeningLine(OPENING_BOOK_SOLID, "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 g1f3 f8e7 c1f4 e8g8", "Queen's Gambit Declined")
+-- Positional / Catalan & London
+registerOpeningLine(OPENING_BOOK_POSITIONAL, "d2d4 g8f6 c2c4 e7e6 g1f3 d7d5 g2g3 f8e7 f1g2 e8g8 e1g1 d5c4 d1c2 a7a6 c2c4 b7b5", "Catalan Open (Carlsen/Kramnik)")
+registerOpeningLine(OPENING_BOOK_POSITIONAL, "d2d4 g8f6 c2c4 e7e6 g1f3 d7d5 g2g3 f8e7 f1g2 e8g8 e1g1 c7c6 b1d2 b7b6", "Catalan Closed Mainline")
+registerOpeningLine(OPENING_BOOK_POSITIONAL, "d2d4 d7d5 c1f4 g8f6 e2e3 c7c5 c2c3 b8c6 b1d2 e7e6 g1f3 f8d6 f4g3 e8g8 f1d3", "London System Master")
+registerOpeningLine(OPENING_BOOK_POSITIONAL, "c2c4 e7e5 b1c3 g8f6 g1f3 b8c6 g2g3 d7d5 c4d5 f6d5 f1g2 d5b6 e1g1 f8e7", "English Four Knights")
+registerOpeningLine(OPENING_BOOK_POSITIONAL, "g1f3 d7d5 g2g3 g8f6 f1g2 c7c6 e1g1 c8g4 d2d3 b8d7 b1d2 e7e5 e2e4", "King's Indian Attack (GM)")
+
+-- Sharp / Tactical (Non-Gambit Sound Lines)
+registerOpeningLine(OPENING_BOOK_SHARP, "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 c1g5 e7e6 f2f4 f8e7 d1f3", "Sicilian Najdorf 6.Bg5")
+registerOpeningLine(OPENING_BOOK_SHARP, "e2e4 c7c5 g1f3 e7e6 d2d4 c5d4 f3d4 b8c6 b1c3 d8c7 c1e3 a7a6 f1d3 g8f6 e1g1", "Sicilian Taimanov Main")
+registerOpeningLine(OPENING_BOOK_SHARP, "d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 g1f3 e8g8 f1e2 e7e5 e1g1 b8c6 d4d5 c6e7", "King's Indian Mar del Plata")
+registerOpeningLine(OPENING_BOOK_SHARP, "d2d4 g8f6 c2c4 g7g6 b1c3 d7d5 c4d5 f6d5 e2e4 d5c3 b2c3 f8g7 f1c4 c7c5 g1e2", "Grunfeld Exchange (2800+)")
+registerOpeningLine(OPENING_BOOK_SHARP, "e2e4 e7e6 d2d4 d7d5 b1c3 f8b4 e4e5 c7c5 a2a3 b4c3 b2c3 g8e7 d1g4", "French Winawer Poisoned")
 
 -- ---------------------------------------------------------------------------
 -- Zero-Allocation Board State, Zobrist & Make/Unmake Engine
@@ -1928,6 +2002,14 @@ local function createBoardState(boardStr, turnColor, castleStr, epSq)
     end
 
     local castleMask = castleStrToMask(castleStr)
+    -- Sesuaikan castleMask dengan posisi fisik raja & benteng saat ini
+    if grid[5] ~= "K" then castleMask = bit32.band(castleMask, bit32.bnot(3)) end
+    if grid[8] ~= "R" then castleMask = bit32.band(castleMask, bit32.bnot(1)) end
+    if grid[1] ~= "R" then castleMask = bit32.band(castleMask, bit32.bnot(2)) end
+    if grid[61] ~= "k" then castleMask = bit32.band(castleMask, bit32.bnot(12)) end
+    if grid[64] ~= "r" then castleMask = bit32.band(castleMask, bit32.bnot(4)) end
+    if grid[57] ~= "r" then castleMask = bit32.band(castleMask, bit32.bnot(8)) end
+
     h1 = bit32.bxor(h1, ZOBRIST_CASTLE_H1[castleMask])
     h2 = bit32.bxor(h2, ZOBRIST_CASTLE_H2[castleMask])
 
@@ -2060,26 +2142,22 @@ local function makeMove(st, mv)
 
     local h1, h2 = st.h1, st.h2
 
-    -- Hapus EP lama dari hash
     if st.epSq > 0 then
         h1 = bit32.bxor(h1, ZOBRIST_EP_H1[st.epSq])
         h2 = bit32.bxor(h2, ZOBRIST_EP_H2[st.epSq])
     end
 
-    -- Hapus bidak asal dari hash
     local movedPid = PIECE_HASH_IDS[movedPiece]
     h1 = bit32.bxor(h1, ZOBRIST_H1[fromSq][movedPid])
     h2 = bit32.bxor(h2, ZOBRIST_H2[fromSq][movedPid])
     grid[fromSq] = "."
 
-    -- Hapus bidak termakan di tujuan jika ada
     if capturedPiece ~= "." then
         local capPid = PIECE_HASH_IDS[capturedPiece]
         h1 = bit32.bxor(h1, ZOBRIST_H1[toSq][capPid])
         h2 = bit32.bxor(h2, ZOBRIST_H2[toSq][capPid])
     end
 
-    -- En passant capture
     if mv.epCaptureSq then
         local epSqCap = mv.epCaptureSq
         local epVictim = grid[epSqCap]
@@ -2092,7 +2170,6 @@ local function makeMove(st, mv)
         end
     end
 
-    -- Tempatkan bidak di petak tujuan (atau bidak promosi)
     local placedPiece = movedPiece
     if mv.promo then
         local isWhite = (movedPiece >= "A" and movedPiece <= "Z")
@@ -2103,7 +2180,6 @@ local function makeMove(st, mv)
     h1 = bit32.bxor(h1, ZOBRIST_H1[toSq][placedPid])
     h2 = bit32.bxor(h2, ZOBRIST_H2[toSq][placedPid])
 
-    -- Rokade: pindahkan benteng
     if mv.rookFromSq and mv.rookToSq then
         local rFrom, rTo = mv.rookFromSq, mv.rookToSq
         local rookPiece = grid[rFrom]
@@ -2114,14 +2190,12 @@ local function makeMove(st, mv)
         grid[rFrom] = "."
     end
 
-    -- Update posisi raja
     if movedPiece == "K" then
         st.wKingSq = toSq
     elseif movedPiece == "k" then
         st.bKingSq = toSq
     end
 
-    -- Update hak rokade
     local oldCastle = st.castleMask
     local newCastle = bit32.band(oldCastle, CASTLE_MASK_UPDATE[fromSq], CASTLE_MASK_UPDATE[toSq])
     if newCastle ~= oldCastle then
@@ -2130,7 +2204,6 @@ local function makeMove(st, mv)
         st.castleMask = newCastle
     end
 
-    -- Update EP baru
     local newEp = mv.doublePawnEpSq or 0
     st.epSq = newEp
     if newEp > 0 then
@@ -2138,7 +2211,6 @@ local function makeMove(st, mv)
         h2 = bit32.bxor(h2, ZOBRIST_EP_H2[newEp])
     end
 
-    -- Flip giliran
     st.turn = (st.turn == "w") and "b" or "w"
     h1 = bit32.bxor(h1, ZOBRIST_TURN_H1)
     h2 = bit32.bxor(h2, ZOBRIST_TURN_H2)
@@ -2227,7 +2299,7 @@ local function getSmallestAttacker(grid, trk, tfl, byColor)
         local nrk, nfl = trk + off[1], tfl + off[2]
         if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
             local sq = frToSq1(nfl, nrk)
-            if grid[sq] == eN then return sq, 320 end
+            if grid[sq] == eN then return sq, 325 end
         end
     end
 
@@ -2238,7 +2310,7 @@ local function getSmallestAttacker(grid, trk, tfl, byColor)
             local sq = frToSq1(rfl, rrk)
             local p = grid[sq]
             if p ~= "." then
-                if p == eB then return sq, 335 end
+                if p == eB then return sq, 340 end
                 break
             end
             rrk += dir[1]
@@ -2268,7 +2340,7 @@ local function getSmallestAttacker(grid, trk, tfl, byColor)
             local sq = frToSq1(rfl, rrk)
             local p = grid[sq]
             if p ~= "." then
-                if p == eQ then return sq, 940 end
+                if p == eQ then return sq, 960 end
                 break
             end
             rrk += dir[1]
@@ -2296,15 +2368,15 @@ local function evaluateSEE(st, mv)
     local grid = st.grid
     local fromSq = mv.fromSq
     local toSq = mv.toSq
-    local targetVal = (grid[toSq] ~= "." and PIECE_VALUES[grid[toSq]]) or (mv.epCaptureSq and 100 or 0)
+    local targetVal = (grid[toSq] ~= "." and SEE_VALUE[grid[toSq]]) or (mv.epCaptureSq and 100 or 0)
     if targetVal == 0 and not mv.promo then
         return 0
     end
 
     local attPiece = grid[fromSq]
-    local attVal = PIECE_VALUES[attPiece] or 100
+    local attVal = SEE_VALUE[attPiece] or 100
     if mv.promo then
-        local promoVal = PIECE_VALUES[mv.promo] or 940
+        local promoVal = SEE_VALUE[mv.promo] or 960
         targetVal += (promoVal - 100)
         attVal = promoVal
     end
@@ -2355,6 +2427,7 @@ local function evaluateSEE(st, mv)
 
     return seeGain[1]
 end
+
 -- ---------------------------------------------------------------------------
 -- Zero-Allocation Pseudo-Legal & Strictly-Legal Move Generator
 -- ---------------------------------------------------------------------------
@@ -2381,23 +2454,26 @@ local function generatePseudoMoves(st, capturesOnly)
             local seeVal = evaluateSEE(st, mv)
             mv.see = seeVal
             if seeVal >= 0 then
-                score += 100000 + seeVal * 10
+                score += 120000 + seeVal * 12
             else
-                score += 10000 + seeVal
+                score += 8000 + seeVal
             end
         end
 
         if mv.promo then
             if mv.promo == "q" then
-                score += 90000
+                score += 105000
             elseif mv.promo == "n" then
-                score += 65000
+                score += 75000
             else
                 score += 20000
             end
         end
 
         if not isCapture and not mv.promo then
+            if mv.rookFromSq then
+                score += 42000
+            end
             local hk = mv.fromSq * 64 + mv.toSq
             score += (chess.history[hk] or 0)
         end
@@ -2564,14 +2640,15 @@ local function generateStrictlyLegalMoves(st)
 end
 
 -- ---------------------------------------------------------------------------
--- Grandmaster Evaluation (Material, Tapered PST, King Safety, Mobility, Mop-Up)
+-- PeSTO Tapered Evaluation + Hanging Piece Detection + Anti-Rook-Shuffle
 -- ---------------------------------------------------------------------------
 local wPawnsByFile = table.create(8, 0)
 local bPawnsByFile = table.create(8, 0)
 local wMaxPawnRk = table.create(8, 0)
 local bMinPawnRk = table.create(8, 9)
 
-local PASSED_PAWN_BONUS = { 0, 10, 20, 36, 62, 105, 165, 0 }
+local PASSED_PAWN_BONUS_MG = { 0,  6, 14, 24, 44,  78, 130, 0 }
+local PASSED_PAWN_BONUS_EG = { 0, 14, 26, 46, 82, 138, 215, 0 }
 
 local function countPieceMobility(grid, sq, low, ownColor)
     local fl, rk = sqToFileRank(sq)
@@ -2621,7 +2698,7 @@ local function evaluateKingZoneDanger(grid, kingSq, defenderColor)
                 local nfl = kFl + df
                 if nfl >= 0 and nfl <= 7 and not (dr == 0 and df == 0) then
                     if isSquareAttacked(grid, nrk, nfl, attackerColor) then
-                        danger += 14
+                        danger += 16
                     end
                 end
             end
@@ -2633,17 +2710,13 @@ end
 
 local function evaluateState(st)
     local grid = st.grid
-    local whiteMat = 0
-    local blackMat = 0
-    local whitePos = 0
-    local blackPos = 0
+    local whiteMg, blackMg = 0, 0
+    local whiteEg, blackEg = 0, 0
     local phase = 0
-    local wBishops = 0
-    local bBishops = 0
-    local wUndeveloped = 0
-    local bUndeveloped = 0
-    local wQueenMoved = false
-    local bQueenMoved = false
+    local wBishops, bBishops = 0, 0
+    local wUndeveloped, bUndeveloped = 0, 0
+    local wQueenMoved, bQueenMoved = false, false
+    local wHangingPen, bHangingPen = 0, 0
 
     for f = 1, 8 do
         wPawnsByFile[f] = 0
@@ -2658,56 +2731,101 @@ local function evaluateState(st)
             local fl, rk = sqToFileRank(sq)
             local fIdx = fl + 1
             local low = string.lower(p)
-            local mat = PIECE_VALUES[low] or 0
             phase += PHASE_WEIGHTS[low] or 0
 
             if p >= "A" and p <= "Z" then
                 if low ~= "k" then
-                    whiteMat += mat
-                    local pstTbl = PST_BY_LOWER[low]
-                    whitePos += (pstTbl and pstTbl[rk][fIdx] or 0)
+                    local mgTbl = PST_MG_BY_LOWER[low]
+                    local egTbl = PST_EG_BY_LOWER[low]
+                    whiteMg += MG_VALUE[low] + (mgTbl and mgTbl[rk][fIdx] or 0)
+                    whiteEg += EG_VALUE[low] + (egTbl and egTbl[rk][fIdx] or 0)
+
+                    -- Deteksi bidak menggantung (diserang musuh tanpa dijaga kawan)
+                    if isSquareAttacked(grid, rk, fl, "b") and not isSquareAttacked(grid, rk, fl, "w") then
+                        wHangingPen += math.floor(MG_VALUE[low] * 0.22)
+                    end
 
                     if low == "p" then
                         wPawnsByFile[fIdx] += 1
                         if rk > wMaxPawnRk[fIdx] then wMaxPawnRk[fIdx] = rk end
+                        if (fl == 3 or fl == 4) and (rk == 4 or rk == 5) then
+                            whiteMg += 14
+                        end
                     elseif low == "b" then
                         wBishops += 1
                         if rk == 1 and (fl == 2 or fl == 5) then wUndeveloped += 1 end
-                        whitePos += countPieceMobility(grid, sq, "b", "w") * 4
+                        local mob = countPieceMobility(grid, sq, "b", "w")
+                        whiteMg += mob * 4
+                        whiteEg += mob * 5
                     elseif low == "n" then
                         if rk == 1 and (fl == 1 or fl == 6) then wUndeveloped += 1 end
-                        whitePos += countPieceMobility(grid, sq, "n", "w") * 4
+                        local mob = countPieceMobility(grid, sq, "n", "w")
+                        whiteMg += mob * 4
+                        whiteEg += mob * 4
                     elseif low == "q" then
                         if sq ~= 4 then wQueenMoved = true end
-                        whitePos += countPieceMobility(grid, sq, "q", "w") * 2
+                        local mob = countPieceMobility(grid, sq, "q", "w")
+                        whiteMg += mob * 2
+                        whiteEg += mob * 3
                     elseif low == "r" then
-                        if rk == 7 then whitePos += 36 end
-                        whitePos += countPieceMobility(grid, sq, "r", "w") * 2
+                        if rk == 7 then
+                            whiteMg += 32
+                            whiteEg += 42
+                        end
+                        local mob = countPieceMobility(grid, sq, "r", "w")
+                        whiteMg += mob * 2
+                        whiteEg += mob * 4
+                        -- Penalti keras jika benteng a1/h1 pindah di rank 1 ke b1/c1/g1 saat perwira minor belum berkembang & belum rokade
+                        if rk == 1 and wUndeveloped >= 2 and (sq == 2 or sq == 3 or sq == 7) then
+                            whiteMg -= 38
+                        end
                     end
                 end
             else
                 if low ~= "k" then
-                    blackMat += mat
                     local mirrorRk = 9 - rk
-                    local pstTbl = PST_BY_LOWER[low]
-                    blackPos += (pstTbl and pstTbl[mirrorRk][fIdx] or 0)
+                    local mgTbl = PST_MG_BY_LOWER[low]
+                    local egTbl = PST_EG_BY_LOWER[low]
+                    blackMg += MG_VALUE[low] + (mgTbl and mgTbl[mirrorRk][fIdx] or 0)
+                    blackEg += EG_VALUE[low] + (egTbl and egTbl[mirrorRk][fIdx] or 0)
+
+                    if isSquareAttacked(grid, rk, fl, "w") and not isSquareAttacked(grid, rk, fl, "b") then
+                        bHangingPen += math.floor(MG_VALUE[low] * 0.22)
+                    end
 
                     if low == "p" then
                         bPawnsByFile[fIdx] += 1
                         if rk < bMinPawnRk[fIdx] then bMinPawnRk[fIdx] = rk end
+                        if (fl == 3 or fl == 4) and (rk == 4 or rk == 5) then
+                            blackMg += 14
+                        end
                     elseif low == "b" then
                         bBishops += 1
                         if rk == 8 and (fl == 2 or fl == 5) then bUndeveloped += 1 end
-                        blackPos += countPieceMobility(grid, sq, "b", "b") * 4
+                        local mob = countPieceMobility(grid, sq, "b", "b")
+                        blackMg += mob * 4
+                        blackEg += mob * 5
                     elseif low == "n" then
                         if rk == 8 and (fl == 1 or fl == 6) then bUndeveloped += 1 end
-                        blackPos += countPieceMobility(grid, sq, "n", "b") * 4
+                        local mob = countPieceMobility(grid, sq, "n", "b")
+                        blackMg += mob * 4
+                        blackEg += mob * 4
                     elseif low == "q" then
                         if sq ~= 60 then bQueenMoved = true end
-                        blackPos += countPieceMobility(grid, sq, "q", "b") * 2
+                        local mob = countPieceMobility(grid, sq, "q", "b")
+                        blackMg += mob * 2
+                        blackEg += mob * 3
                     elseif low == "r" then
-                        if rk == 2 then blackPos += 36 end
-                        blackPos += countPieceMobility(grid, sq, "r", "b") * 2
+                        if rk == 2 then
+                            blackMg += 32
+                            blackEg += 42
+                        end
+                        local mob = countPieceMobility(grid, sq, "r", "b")
+                        blackMg += mob * 2
+                        blackEg += mob * 4
+                        if rk == 8 and bUndeveloped >= 2 and (sq == 58 or sq == 59 or sq == 63) then
+                            blackMg -= 38
+                        end
                     end
                 end
             end
@@ -2721,24 +2839,40 @@ local function evaluateState(st)
     local wkFl, wkRk = sqToFileRank(wKingSq)
     local bkFl, bkRk = sqToFileRank(bKingSq)
 
-    local wkMg = PST_KING_MG[wkRk][wkFl + 1]
-    local wkEg = PST_KING_EG[wkRk][wkFl + 1]
-    whitePos += math.floor((wkMg * phase + wkEg * egWeight) / 24)
-
-    local bkMg = PST_KING_MG[9 - bkRk][bkFl + 1]
-    local bkEg = PST_KING_EG[9 - bkRk][bkFl + 1]
-    blackPos += math.floor((bkMg * phase + bkEg * egWeight) / 24)
+    whiteMg += PST_KING_MG[wkRk][wkFl + 1]
+    whiteEg += PST_KING_EG[wkRk][wkFl + 1]
+    blackMg += PST_KING_MG[9 - bkRk][bkFl + 1]
+    blackEg += PST_KING_EG[9 - bkRk][bkFl + 1]
 
     -- Bishop Pair
-    if wBishops >= 2 then whitePos += 50 end
-    if bBishops >= 2 then blackPos += 50 end
+    if wBishops >= 2 then
+        whiteMg += 48
+        whiteEg += 64
+    end
+    if bBishops >= 2 then
+        blackMg += 48
+        blackEg += 64
+    end
 
-    -- Pembukaan & King Safety Middlegame
-    if phase >= 12 then
-        if wQueenMoved and wUndeveloped >= 3 then whitePos -= 35 end
-        if bQueenMoved and bUndeveloped >= 3 then blackPos -= 35 end
-        whitePos -= wUndeveloped * 10
-        blackPos -= bUndeveloped * 10
+    -- Penalti bidak menggantung (lebih ringan untuk pihak yang sedang jalan karena bisa menyelamatkannya)
+    if st.turn == "w" then
+        whiteMg -= math.floor(wHangingPen * 0.45)
+        blackMg -= bHangingPen
+    else
+        blackMg -= math.floor(bHangingPen * 0.45)
+        whiteMg -= wHangingPen
+    end
+
+    -- Pengembangan Pembukaan & King Safety Middlegame
+    if phase >= 10 then
+        if wQueenMoved and wUndeveloped >= 2 then whiteMg -= 42 end
+        if bQueenMoved and bUndeveloped >= 2 then blackMg -= 42 end
+        whiteMg -= wUndeveloped * 14
+        blackMg -= bUndeveloped * 14
+
+        -- Bonus sudah rokade aman
+        if wkRk == 1 and (wkFl == 6 or wkFl == 2) then whiteMg += 34 end
+        if bkRk == 8 and (bkFl == 6 or bkFl == 2) then blackMg += 34 end
 
         -- Perisai Pion Raja Putih
         if wkRk <= 2 and (wkFl <= 2 or wkFl >= 5) then
@@ -2748,16 +2882,17 @@ local function evaluateState(st)
                     local p2 = grid[frToSq1(sf, 2)]
                     local p3 = grid[frToSq1(sf, 3)]
                     if p2 == "P" then
-                        whitePos += 14
+                        whiteMg += 15
                     elseif p3 == "P" then
-                        whitePos += 7
+                        whiteMg += 7
                     else
-                        whitePos -= 18
+                        whiteMg -= 20
                     end
                 end
             end
-        elseif wkRk == 1 and wkFl >= 3 and wkFl <= 5 then
-            whitePos -= 26
+        elseif wkRk == 1 and wkFl >= 3 and wkFl <= 5 and bit32.band(st.castleMask, 3) == 0 then
+            -- Kehilangan hak rokade tapi raja masih terjebak di tengah
+            whiteMg -= 45
         end
 
         -- Perisai Pion Raja Hitam
@@ -2768,34 +2903,45 @@ local function evaluateState(st)
                     local p7 = grid[frToSq1(sf, 7)]
                     local p6 = grid[frToSq1(sf, 6)]
                     if p7 == "p" then
-                        blackPos += 14
+                        blackMg += 15
                     elseif p6 == "p" then
-                        blackPos += 7
+                        blackMg += 7
                     else
-                        blackPos -= 18
+                        blackMg -= 20
                     end
                 end
             end
-        elseif bkRk == 8 and bkFl >= 3 and bkFl <= 5 then
-            blackPos -= 26
+        elseif bkRk == 8 and bkFl >= 3 and bkFl <= 5 and bit32.band(st.castleMask, 12) == 0 then
+            blackMg -= 45
         end
 
-        -- Tekanan ke Zona Raja
-        whitePos -= math.floor((evaluateKingZoneDanger(grid, wKingSq, "w") * phase) / 24)
-        blackPos -= math.floor((evaluateKingZoneDanger(grid, bKingSq, "b") * phase) / 24)
+        whiteMg -= evaluateKingZoneDanger(grid, wKingSq, "w")
+        blackMg -= evaluateKingZoneDanger(grid, bKingSq, "b")
     end
 
-    -- Struktur Pion & Lajur Benteng
+    -- Struktur Pion & Passed Pawn
     for f = 1, 8 do
         local wp = wPawnsByFile[f]
         local bp = bPawnsByFile[f]
-        if wp > 1 then whitePos -= (wp - 1) * 16 end
-        if bp > 1 then blackPos -= (bp - 1) * 16 end
+        if wp > 1 then
+            whiteMg -= (wp - 1) * 14
+            whiteEg -= (wp - 1) * 20
+        end
+        if bp > 1 then
+            blackMg -= (bp - 1) * 14
+            blackEg -= (bp - 1) * 20
+        end
 
         local wHasNeighbor = (f > 1 and wPawnsByFile[f - 1] > 0) or (f < 8 and wPawnsByFile[f + 1] > 0)
         local bHasNeighbor = (f > 1 and bPawnsByFile[f - 1] > 0) or (f < 8 and bPawnsByFile[f + 1] > 0)
-        if wp > 0 and not wHasNeighbor then whitePos -= 14 end
-        if bp > 0 and not bHasNeighbor then blackPos -= 14 end
+        if wp > 0 and not wHasNeighbor then
+            whiteMg -= 12
+            whiteEg -= 16
+        end
+        if bp > 0 and not bHasNeighbor then
+            blackMg -= 12
+            blackEg -= 16
+        end
 
         if wp > 0 then
             local rk = wMaxPawnRk[f]
@@ -2803,7 +2949,8 @@ local function evaluateState(st)
                 or (f > 1 and bMinPawnRk[f - 1] > rk and bMinPawnRk[f - 1] <= 8)
                 or (f < 8 and bMinPawnRk[f + 1] > rk and bMinPawnRk[f + 1] <= 8)
             if not blocked then
-                whitePos += PASSED_PAWN_BONUS[rk] or 0
+                whiteMg += PASSED_PAWN_BONUS_MG[rk] or 0
+                whiteEg += PASSED_PAWN_BONUS_EG[rk] or 0
             end
         end
 
@@ -2813,40 +2960,48 @@ local function evaluateState(st)
                 or (f > 1 and wMaxPawnRk[f - 1] < rk and wMaxPawnRk[f - 1] >= 1)
                 or (f < 8 and wMaxPawnRk[f + 1] < rk and wMaxPawnRk[f + 1] >= 1)
             if not blocked then
-                blackPos += PASSED_PAWN_BONUS[9 - rk] or 0
+                blackMg += PASSED_PAWN_BONUS_MG[9 - rk] or 0
+                blackEg += PASSED_PAWN_BONUS_EG[9 - rk] or 0
             end
         end
     end
 
+    -- Benteng pada lajur terbuka / semi-terbuka
     for sq = 1, 64 do
         local p = grid[sq]
         if p == "R" then
             local fl = (sq - 1) % 8 + 1
             if wPawnsByFile[fl] == 0 then
-                whitePos += (bPawnsByFile[fl] == 0) and 28 or 14
+                local bonus = (bPawnsByFile[fl] == 0) and 28 or 14
+                whiteMg += bonus
+                whiteEg += bonus
             end
         elseif p == "r" then
             local fl = (sq - 1) % 8 + 1
             if bPawnsByFile[fl] == 0 then
-                blackPos += (wPawnsByFile[fl] == 0) and 28 or 14
+                local bonus = (wPawnsByFile[fl] == 0) and 28 or 14
+                blackMg += bonus
+                blackEg += bonus
             end
         end
     end
 
     -- Endgame Mop-Up: Sudutkan Raja lawan saat unggul materi jauh
-    local matDiff = whiteMat - blackMat
-    if phase <= 10 and math.abs(matDiff) >= 250 then
+    local egMatDiff = whiteEg - blackEg
+    if phase <= 10 and math.abs(egMatDiff) >= 220 then
         local kingDist = math.abs(wkFl - bkFl) + math.abs(wkRk - bkRk)
-        if matDiff > 0 then
+        if egMatDiff > 0 then
             local enemyCornerDist = math.max(math.abs(bkFl - 3.5), math.abs(bkRk - 3.5))
-            whitePos += math.floor(enemyCornerDist * 18 + (14 - kingDist) * 7)
+            whiteEg += math.floor(enemyCornerDist * 22 + (14 - kingDist) * 9)
         else
             local enemyCornerDist = math.max(math.abs(wkFl - 3.5), math.abs(wkRk - 3.5))
-            blackPos += math.floor(enemyCornerDist * 18 + (14 - kingDist) * 7)
+            blackEg += math.floor(enemyCornerDist * 22 + (14 - kingDist) * 9)
         end
     end
 
-    local totalDiff = (whiteMat + whitePos) - (blackMat + blackPos)
+    local whiteTotal = math.floor((whiteMg * phase + whiteEg * egWeight) / 24)
+    local blackTotal = math.floor((blackMg * phase + blackEg * egWeight) / 24)
+    local totalDiff = whiteTotal - blackTotal
     return (st.turn == "w") and totalDiff or -totalDiff
 end
 
@@ -2865,15 +3020,16 @@ local function hasNonPawnMaterial(st, color)
 end
 
 -- ---------------------------------------------------------------------------
--- PVS + Null-Move Pruning + SEE Quiescence + 1.2ms Time-Slicing
+-- PVS + Aspiration Windows + Null-Move Pruning + SEE Quiescence
 -- ---------------------------------------------------------------------------
-local searchCpuBudget = 0.65
+local searchCpuBudget = 0.90
 local searchCpuUsed = 0
 local searchSliceStart = 0
 local searchNodes = 0
 local searchAborted = false
 local searchCanAbort = false
 local searchCanYield = false
+local rootSideColor = "w"
 
 local function checkSearchBudget()
     searchNodes += 1
@@ -2912,7 +3068,7 @@ local function quiesceSearch(st, alpha, beta, qPly)
         end
     end
 
-    if qPly >= 8 then
+    if qPly >= 10 then
         return inCheck and evaluateState(st) or standPat
     end
 
@@ -2921,11 +3077,10 @@ local function quiesceSearch(st, alpha, beta, qPly)
 
     for _, mv in ipairs(moves) do
         if not inCheck then
-            -- Pangkas pertukaran merugikan (SEE < 0) dan delta pruning
             if (mv.see or 0) < 0 and not mv.promo then
                 continue
             end
-            if not mv.promo and standPat + (mv.see or 0) + 180 < alpha then
+            if not mv.promo and standPat + (mv.see or 0) + 190 < alpha then
                 continue
             end
         end
@@ -2959,15 +3114,14 @@ local function quiesceSearch(st, alpha, beta, qPly)
 end
 
 local function storeTT(key, depth, flag, score, bestFrom, bestTo)
-    if chess.ttSize >= 32000 and not chess.tt[key] then
-        -- Hapus entri dangkal saja agar cache dalam tetap terjaga
+    if chess.ttSize >= 36000 and not chess.tt[key] then
         for k, v in pairs(chess.tt) do
             if v.depth <= 2 then
                 chess.tt[k] = nil
                 chess.ttSize -= 1
             end
         end
-        if chess.ttSize >= 30000 then
+        if chess.ttSize >= 32000 then
             table.clear(chess.tt)
             chess.ttSize = 0
         end
@@ -3000,7 +3154,8 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
     local alphaOrig = alpha
     local ttKey = getBoardHash(st)
     if ply > 0 and (chess.gameHashes[ttKey] or 0) >= 1 then
-        return 0
+        -- Contempt: anggap pengulangan posisi merugikan AI (-45 cp) agar AI tidak bolak-balik seri
+        return (st.turn == rootSideColor) and -45 or 45
     end
     local ttEntry = chess.tt[ttKey]
     if ttEntry and ttEntry.depth >= depth and ply > 0 then
@@ -3018,7 +3173,7 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
 
     local side = st.turn
     local inCheck = isKingInCheckState(st, side)
-    if inCheck and depth < 8 then
+    if inCheck and depth < 10 then
         depth += 1
     end
 
@@ -3056,9 +3211,9 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
                 mv.order = 500000
             elseif not mv.isCapture then
                 if k1 and mv.fromSq == k1[1] and mv.toSq == k1[2] then
-                    mv.order = 85000
+                    mv.order = 90000
                 elseif k2 and mv.fromSq == k2[1] and mv.toSq == k2[2] then
-                    mv.order = 80000
+                    mv.order = 85000
                 end
             end
         end
@@ -3119,7 +3274,7 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
                     chess.killers1[ply] = { mv.fromSq, mv.toSq }
                 end
                 local hk = mv.fromSq * 64 + mv.toSq
-                chess.history[hk] = math.min((chess.history[hk] or 0) + depth * depth * 16, 70000)
+                chess.history[hk] = math.min((chess.history[hk] or 0) + depth * depth * 16, 75000)
             end
             break
         end
@@ -3146,12 +3301,19 @@ local function lookupOpeningBook(grid, side, legalMoves)
         return nil
     end
 
-    local book = (style == "Solid / Master") and OPENING_BOOK_SOLID or OPENING_BOOK_AGGRESSIVE
+    local book = OPENING_BOOK_MASTER
+    if style == "Positional / Catalan" then
+        book = OPENING_BOOK_POSITIONAL
+    elseif style == "Sharp / Tactical" then
+        book = OPENING_BOOK_SHARP
+    end
+
     local posKey = side .. ":" .. table.concat(grid)
     local candidates = book[posKey]
     if not candidates or #candidates == 0 then
-        local fallbackBook = (book == OPENING_BOOK_AGGRESSIVE) and OPENING_BOOK_SOLID or OPENING_BOOK_AGGRESSIVE
-        candidates = fallbackBook[posKey]
+        candidates = OPENING_BOOK_MASTER[posKey]
+            or OPENING_BOOK_POSITIONAL[posKey]
+            or OPENING_BOOK_SHARP[posKey]
     end
     if not candidates or #candidates == 0 then
         return nil
@@ -3178,7 +3340,7 @@ local function lookupOpeningBook(grid, side, legalMoves)
         fromSq = picked.move.fromSq,
         toSq = picked.move.toSq,
         promo = picked.move.promo,
-        score = 45,
+        score = 35,
         bookName = picked.name,
         notation = string.format("%s%s -> %s [%s]", pieceLetter, sqToAlgebraic(picked.move.fromSq), sqToAlgebraic(picked.move.toSq), picked.name),
     }
@@ -3196,6 +3358,36 @@ local function formatMoveNotation(grid, mv, extraTag)
     return string.format("%s%s -> %s%s%s", pieceLetter, sqToAlgebraic(mv.fromSq), sqToAlgebraic(mv.toSq), promoTag, suffix)
 end
 
+-- Penalti langsung di root agar AI tidak mengulang-ulang langkah bolak-balik (seperti Ra1-b1-a1)
+local function getRootRepetitionPenalty(st, mv)
+    local pen = 0
+    local hist = chess.recentMoveHistory
+    local n = #hist
+    if n >= 1 then
+        local last = hist[n]
+        -- Baru saja memindahkan bidak dari last.fromSq ke last.toSq, lalu langsung memundurkannya kembali!
+        if last and mv.fromSq == last.toSq and mv.toSq == last.fromSq and not mv.isCapture then
+            pen += 95
+        end
+    end
+    if n >= 2 then
+        local prev2 = hist[n - 1]
+        if prev2 and mv.fromSq == prev2.fromSq and mv.toSq == prev2.toSq and not mv.isCapture then
+            pen += 75
+        end
+    end
+
+    makeMove(st, mv)
+    local nextHash = getBoardHash(st)
+    unmakeMove(st, mv)
+
+    local seen = chess.gameHashes[nextHash] or 0
+    if seen >= 1 then
+        pen += 135 * seen
+    end
+    return pen
+end
+
 local function computeBestChessMove(turnState, myColor, allowYield)
     if type(turnState) ~= "table" or type(turnState.Board) ~= "string" or #turnState.Board < 64 then
         return nil
@@ -3206,6 +3398,7 @@ local function computeBestChessMove(turnState, myColor, allowYield)
         local t = string.lower(tostring(turnState.Turn or ""))
         side = (t == "black" or t == "b") and "b" or "w"
     end
+    rootSideColor = side
 
     local epSq = (type(turnState.Ep) == "number" and turnState.Ep >= 1 and turnState.Ep <= 64) and turnState.Ep
         or ((type(turnState.EnPassant) == "number" and turnState.EnPassant >= 1 and turnState.EnPassant <= 64) and turnState.EnPassant or 0)
@@ -3240,14 +3433,27 @@ local function computeBestChessMove(turnState, myColor, allowYield)
         chess.history[k] = math.floor(v * 0.5)
     end
 
-    local minDepth = 3
-    local maxDepth = math.clamp(CONFIG.Chess.Depth or 7, 3, 8)
+    -- Urutkan langkah root awal berdasarkan evaluasi statis + anti-repetisi agar pencarian langsung fokus ke kandidat terbaik
+    for _, mv in ipairs(legal) do
+        local repPen = getRootRepetitionPenalty(st, mv)
+        mv.repPenalty = repPen
+        makeMove(st, mv)
+        local quickEval = -evaluateState(st)
+        unmakeMove(st, mv)
+        mv.rootScore = quickEval - repPen + (mv.order or 0) * 0.001
+    end
+    table.sort(legal, function(a, b)
+        return (a.rootScore or -math.huge) > (b.rootScore or -math.huge)
+    end)
+
+    local minDepth = 4
+    local maxDepth = math.clamp(CONFIG.Chess.Depth or 8, 4, 10)
 
     searchNodes = 0
     searchAborted = false
     searchCanAbort = false
     searchCanYield = (allowYield == true)
-    searchCpuBudget = math.clamp(CONFIG.Chess.ThinkTime or 0.65, 0.15, 2.5)
+    searchCpuBudget = math.clamp(CONFIG.Chess.ThinkTime or 0.90, 0.20, 3.0)
     searchCpuUsed = 0
     searchSliceStart = os.clock()
 
@@ -3263,32 +3469,58 @@ local function computeBestChessMove(turnState, myColor, allowYield)
         local alpha = -math.huge
         local beta = math.huge
 
-        for idx, mv in ipairs(legal) do
-            makeMove(st, mv)
+        -- Aspiration Window pada depth >= 4 untuk pencarian lebih dalam
+        if curDepth >= 4 and math.abs(bestScore) < 50000 then
+            alpha = bestScore - 45
+            beta = bestScore + 45
+        end
 
-            local val
-            if idx == 1 then
-                val = -negamaxSearch(st, curDepth - 1, 1, -beta, -alpha, true)
-            else
-                val = -negamaxSearch(st, curDepth - 1, 1, -alpha - 1, -alpha, true)
-                if not searchAborted and val > alpha and val < beta then
-                    val = -negamaxSearch(st, curDepth - 1, 1, -beta, -alpha, true)
+        local retryFullWindow = true
+        while retryFullWindow do
+            retryFullWindow = false
+            iterBestMv = legal[1]
+            iterBestScore = -math.huge
+            local curAlpha = alpha
+            local curBeta = beta
+
+            for idx, mv in ipairs(legal) do
+                makeMove(st, mv)
+
+                local val
+                if idx == 1 then
+                    val = -negamaxSearch(st, curDepth - 1, 1, -curBeta, -curAlpha, true)
+                else
+                    val = -negamaxSearch(st, curDepth - 1, 1, -curAlpha - 1, -curAlpha, true)
+                    if not searchAborted and val > curAlpha and val < curBeta then
+                        val = -negamaxSearch(st, curDepth - 1, 1, -curBeta, -curAlpha, true)
+                    end
+                end
+
+                unmakeMove(st, mv)
+
+                if searchAborted then
+                    break
+                end
+
+                -- Terapkan penalti anti-repetisi di root (kecuali jika langkah tersebut menemukan skakmat pasti)
+                local adjustedVal = (math.abs(val) < 80000) and (val - (mv.repPenalty or 0)) or val
+                mv.rootScore = adjustedVal
+
+                if adjustedVal > iterBestScore then
+                    iterBestScore = adjustedVal
+                    iterBestMv = mv
+                end
+                if adjustedVal > curAlpha then
+                    curAlpha = adjustedVal
                 end
             end
 
-            unmakeMove(st, mv)
-
-            if searchAborted then
-                break
-            end
-
-            mv.rootScore = val
-            if val > iterBestScore then
-                iterBestScore = val
-                iterBestMv = mv
-            end
-            if val > alpha then
-                alpha = val
+            if not searchAborted and (alpha > -math.huge or beta < math.huge) then
+                if iterBestScore <= alpha or iterBestScore >= beta then
+                    alpha = -math.huge
+                    beta = math.huge
+                    retryFullWindow = true
+                end
             end
         end
 
@@ -3783,6 +4015,7 @@ local function applyChessTableState(tblState)
         chess.states[tblState.Id] = nil
         if chess.lastRepTableId == tblState.Id then
             table.clear(chess.gameHashes)
+            table.clear(chess.recentMoveHistory)
             chess.lastRepTableId = nil
         end
         if chess.cachedTableId == tblState.Id then
@@ -3796,6 +4029,7 @@ local function applyChessTableState(tblState)
         if type(tblState.Board) == "string" and #tblState.Board >= 64 then
             if chess.lastRepTableId ~= tblState.Id then
                 table.clear(chess.gameHashes)
+                table.clear(chess.recentMoveHistory)
                 chess.lastRepTableId = tblState.Id
             end
             local tLow = string.lower(tostring(tblState.Turn or ""))
@@ -3960,6 +4194,10 @@ local function executeChessMoveNow(mv)
         return false
     end
     chess.busy = true
+    table.insert(chess.recentMoveHistory, { fromSq = mv.fromSq, toSq = mv.toSq })
+    if #chess.recentMoveHistory > 12 then
+        table.remove(chess.recentMoveHistory, 1)
+    end
     task.spawn(function()
         local ok, res = pcall(function()
             return chess.moveRF:InvokeServer({
@@ -4211,7 +4449,7 @@ local function stepChessAssistant()
     if not mv then
         hideChessMarkers()
         updateMiniBoardGui(tableState, myColor, true, nil)
-        setChessStatus("Status Catur: Menganalisis Gambit & Taktik...")
+        setChessStatus("Status Catur: Menghitung variasi Super-GM (2800+)...")
         return
     end
 
@@ -4668,8 +4906,8 @@ ChessTab:CreateButton({
 ChessTab:CreateSection("Katalog 3 • Gaya Pembukaan & Parameter Engine")
 
 ChessTab:CreateDropdown({
-    Name = "Gaya Pembukaan & Gambit",
-    Options = { "Agresif / Gambit", "Solid / Master", "Off (Pure Engine)" },
+    Name = "Repertoar Pembukaan (2800+ ELO)",
+    Options = { "Solid / Master (2800+)", "Positional / Catalan", "Sharp / Tactical", "Off (Pure Engine)" },
     CurrentOption = { CONFIG.Chess.OpeningStyle },
     MultipleOptions = false,
     Flag = "JoytribeChessOpeningStyle",
@@ -4685,7 +4923,7 @@ ChessTab:CreateDropdown({
 
 ChessTab:CreateSlider({
     Name = "Kedalaman Berpikir AI (Max Depth)",
-    Range = { 3, 8 },
+    Range = { 4, 10 },
     Increment = 1,
     Suffix = " ply",
     CurrentValue = CONFIG.Chess.Depth,
@@ -5058,6 +5296,7 @@ local function cleanup()
     table.clear(chess.killers2)
     table.clear(chess.history)
     table.clear(chess.gameHashes)
+    table.clear(chess.recentMoveHistory)
     chess.lastRepTableId = nil
 
     destroyChessMarkers()
@@ -5082,4 +5321,4 @@ end
 
 env.JoytribeRayfieldCleanup = cleanup
 
-notify("Loaded (Grandmaster Chess AI: Make/Unmake + SEE + PVS + NMP)")
+notify("Loaded (Super-GM 2800+ Chess AI: PeSTO Eval + Master Book + Anti-Shuffle)")
