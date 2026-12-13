@@ -1,4 +1,4 @@
-script_key = "mqhu9xz6776g6vsze7n2da5x5lz3g949" -- script: AlamVoiceLua.lua
+script_key = "s5ms15s5o150arun9s571m15qk100651" -- script: AlamVoiceLua.lua
 --[[
 
     This script is protected with
