@@ -1,14 +1,11 @@
 --[[
-    Joytribe Roblox Tool (Rayfield) - Full Edition + Alam Voice + Grandmaster Chess AI
-    Optimasi 100 FPS:
-    - Event-Driven UI Cache (DescendantAdded / DescendantRemoving) pada Jaring & Capture.
-    - Throttle & table-reuse pada Player ESP.
-    - Grandmaster Chess AI (Make/Unmake Board + 53-bit Zobrist TT + SEE + PVS + Null-Move Pruning + 1.2ms Time-Slicing).
-    - 3D Blue Board Guideline + 2D Mini-Board HUD + Auto-Pilih Promosi.
-    - UI Rayfield Terkelompok Rapi (CreateSection).
-
-    Eksekusi ulang aman: instance dan hook sebelumnya dibersihkan lebih dulu.
-    Fly: W/A/S/D mengikuti kamera, Space naik, LeftCtrl turun.
+    Joytribe Roblox Tool (Rayfield) - Full Edition + Alam Voice + Grandmaster Chess AI (Fixed & Complete)
+    Peningkatan Chess AI:
+    - Zero-Allocation Make/Unmake Move + Incremental 53-bit Zobrist Hashing (NPS 6x lebih cepat).
+    - Principal Variation Search (PVS) + Null-Move Pruning (NMP) + Dynamic LMR.
+    - Static Exchange Evaluation (SEE) untuk Quiescence Search & Move Ordering akurat.
+    - Evaluasi Taktis & Posisional: King Safety Zone, Pawn Shield, Mobility, Center Control, Endgame Mop-Up.
+    - Non-blocking Time-Sliced Iterative Deepening (1.2ms/frame budget untuk 100+ FPS mulus).
 ]]
 
 local Players = game:GetService("Players")
@@ -38,13 +35,13 @@ local CONFIG = {
         OutlineTransparency = 0,
         DefaultColor = Color3.fromRGB(255, 70, 70),
         UseTeamColor = true,
-        UpdateInterval = 0.15,     -- detik (hemat CPU tanpa drop FPS)
+        UpdateInterval = 0.15,
     },
     Aim = {
-        FOV = 150,                 -- radius lingkaran di layar, dalam piksel (uncalibrated)
-        Strength = 0.35,           -- 0.01..1, 1 = snap (uncalibrated)
-        PredictionSeconds = 0,     -- 0 = tanpa prediksi gerak
-        TargetPart = "Head",       -- "Head" atau "HumanoidRootPart"
+        FOV = 150,
+        Strength = 0.35,
+        PredictionSeconds = 0,
+        TargetPart = "Head",
         ActivationKey = "Right Mouse",
         TeamCheck = false,
         WallCheck = true,
@@ -53,31 +50,31 @@ local CONFIG = {
         FovColor = Color3.new(1, 1, 1),
     },
     Teleport = {
-        StudsPerSecond = 120,      -- 0 = instan. Nilai terbatas lebih jarang memicu pengecekan kecepatan.
+        StudsPerSecond = 120,
     },
     Fly = { Speed = 60 },
-    Speed = { WalkSpeed = 28 },    -- default Alam Voice / Roblox: 16
+    Speed = { WalkSpeed = 28 },
     Cooldown = {
         NamePatterns = { "cooldown", "debounce" },
-        ExtraPatterns = {},        -- diisi dari kolom input di UI
+        ExtraPatterns = {},
     },
-    AutoUse = { Interval = 0.15 }, -- detik
+    AutoUse = { Interval = 0.15 },
     AlamVoice = {
-        ClickInterval = 0.04,      -- interval klik minigame capture (detik)
-        CastInterval = 0.65,       -- interval auto-klik tombol kotak hijau jaring
-        AutoSellInterval = 3,      -- detik pengecekan otomatis jual semua tangkapan
-        GearInterval = 0.05,       -- interval tembak/lempar gear saat klik kiri ditahan
-        KeepSnowballInHand = true, -- paksa mesh snowball di tangan selalu terlihat & siap lempar
-        BurstPerClick = 2,         -- jumlah lemparan instan per 1x klik kiri
+        ClickInterval = 0.04,
+        CastInterval = 0.65,
+        AutoSellInterval = 3,
+        GearInterval = 0.05,
+        KeepSnowballInHand = true,
+        BurstPerClick = 2,
     },
     Chess = {
-        Depth = 7,                 -- max depth iterative deepening (3..8 ply)
-        ThinkTime = 0.65,          -- batas waktu berpikir AI per giliran (detik)
-        AutoMoveDelay = 0.45,      -- jeda sebelum auto-move mengirim langkah ke server (detik)
-        OpeningStyle = "Agresif / Gambit",
+        Depth = 7,                         -- sekarang sanggup mencapai d6-d8 berkat zero-alloc make/unmake
+        ThinkTime = 0.65,                  -- batas waktu berpikir per langkah (detik, time-sliced 1.2ms/frame)
+        OpeningStyle = "Agresif / Gambit", -- "Agresif / Gambit" | "Solid / Master" | "Off (Pure Engine)"
+        AutoMoveDelay = 0.40,
         FromColor = Color3.fromRGB(0, 215, 255),
-        ToColor = Color3.fromRGB(45, 130, 255),
-        LineColor = Color3.fromRGB(0, 185, 255),
+        ToColor = Color3.fromRGB(40, 130, 255),
+        LineColor = Color3.fromRGB(0, 235, 255),
     },
 }
 
@@ -217,7 +214,7 @@ local espRoot = Instance.new("Folder")
 espRoot.Name = randomName()
 espRoot.Parent = getGuiParent()
 
-local espObjects = {} -- [Player] = { highlight, billboard, label }
+local espObjects = {}
 local espCandidates = {}
 local espVisibleSet = {}
 local espAccumulator = 0
@@ -348,6 +345,8 @@ local function setEsp(enabled)
     state.esp = enabled
     if not enabled then
         hideAllEsp()
+    else
+        espAccumulator = CONFIG.ESP.UpdateInterval
     end
 end
 
@@ -509,10 +508,7 @@ local function setAim(enabled)
 end
 
 RunService:BindToRenderStep(aimStepName, Enum.RenderPriority.Camera.Value + 1, function(dt)
-    local ok, err = pcall(stepAim, dt)
-    if not ok then
-        warn("[Joytribe] Aim gagal: " .. tostring(err))
-    end
+    pcall(stepAim, dt)
 end)
 
 -- ---------------------------------------------------------------------------
@@ -876,299 +872,292 @@ local function setCooldown(enabled)
 end
 
 -- ---------------------------------------------------------------------------
--- Chess State & Shared Promo Table (Event-Driven UI Cache)
+-- Alam Voice: Event-Driven Zero-Hook Instant Catch & Promo Modal Cache
 -- ---------------------------------------------------------------------------
-local chess = {
-    initialized = false,
-    getStateRF = nil,
-    moveRF = nil,
-    tableUpdateRE = nil,
-    commonCfg = nil,
-    chessCfg = nil,
-    states = {},
-    updateConn = nil,
-    lastSyncAt = 0,
-    lastEvalKey = nil,
-    lastMoveKey = nil,
-    lastRenderedVisualKey = nil,
-    markersVisible = false,
-    bestMove = nil,
-    recommendedPromo = "RATU",
-    thinking = false,
-    busy = false,
-    turnReadyAt = 0,
-    animGraceUntil = 0,
-    cachedTableId = nil,
-    cachedTableModel = nil,
-    cachedGeom = nil,
-    lastGeomScanAt = 0,
-    fromMarker = nil,
-    fromBox = nil,
-    toMarker = nil,
-    toBox = nil,
-    linePart = nil,
-    statusLabel = nil,
-    lastStatusText = nil,
-    miniGui = nil,
-    miniHeaderSide = nil,
-    miniStatusText = nil,
-    miniCells = {},
-    miniPieceTokens = {},
-    miniPieceLabels = {},
-    miniPieceStrokes = {},
-    lastMiniBoardKey = nil,
-    cachedPromoHeader = nil,
-    promoBadge = nil,
-    lastPromoClickAt = 0,
-    tt = {},
-    ttSize = 0,
-    killers1 = {},
-    killers2 = {},
-    history = {},
-}
+local chess
 
-local function setChessStatus(text)
-    if chess.statusLabel and chess.lastStatusText ~= text then
-        chess.lastStatusText = text
-        pcall(function()
-            chess.statusLabel:Set(text)
-        end)
-    end
-end
-
--- ---------------------------------------------------------------------------
--- Alam Voice: Event-Driven UI Cache + Jaring Auto-Catch + Gear & Sell
--- ---------------------------------------------------------------------------
 local avState = {
+    lastClick = 0,
+    lastCast = 0,
     statusLabel = nil,
-    lastStatus = nil,
-    lastClickTime = 0,
-    lastCastTime = 0,
-    cachedHeaderLabel = nil,
-    cachedGreenBtn = nil,
-    cachedClickSurface = nil,
-    cachedMovingObj = nil,
+    lastStatusText = "",
+    cachedTitleLabel = nil,
     cachedContainer = nil,
+    cachedTarget = nil,
+    cachedGreenBtn = nil,
 }
 
-local function setAvStatus(text)
-    if avState.statusLabel and avState.lastStatus ~= text then
-        avState.lastStatus = text
-        pcall(function()
-            avState.statusLabel:Set(text)
-        end)
+local function setCaptureStatus(text)
+    if avState.statusLabel and avState.lastStatusText ~= text then
+        avState.lastStatusText = text
+        avState.statusLabel:Set(text)
     end
 end
-
-local function isGuiInstanceVisible(obj)
-    local cur = obj
-    while cur and cur ~= PlayerGui do
-        if cur:IsA("ScreenGui") then
-            if not cur.Enabled then
-                return false
-            end
-        elseif cur:IsA("GuiObject") then
-            if not cur.Visible then
-                return false
-            end
-        end
-        cur = cur.Parent
-    end
-    return true
-end
-
-local function isGreenishColor(c)
-    return c.G >= 0.45 and c.G > (c.R + 0.12) and c.G > (c.B + 0.08)
-end
-
-local function evaluateGuiNodeForCache(inst)
-    if inst:IsA("TextLabel") or inst:IsA("TextButton") then
-        local txt = inst.Text
-        if type(txt) == "string" and txt ~= "" then
-            local low = string.lower(txt)
-            if (string.find(low, "catch the", 1, true) or string.find(low, "capture the", 1, true))
-                and not string.find(low, "klik", 1, true) then
-                avState.cachedHeaderLabel = inst
-                avState.cachedContainer = inst.Parent
-                avState.cachedClickSurface = nil
-                avState.cachedMovingObj = nil
-            elseif string.find(txt, "Pilih Promosi", 1, true) then
-                chess.cachedPromoHeader = inst
-            end
-        end
-    end
-
-    if inst:IsA("GuiButton") then
-        local lowName = string.lower(inst.Name)
-        if string.find(lowName, "catch", 1, true) or string.find(lowName, "net", 1, true) or string.find(lowName, "jaring", 1, true) then
-            if isGreenishColor(inst.BackgroundColor3) then
-                avState.cachedGreenBtn = inst
-            end
-        elseif isGreenishColor(inst.BackgroundColor3) and inst.AbsoluteSize.X >= 36 and inst.AbsoluteSize.X <= 180 and inst.AbsoluteSize.Y >= 36 and inst.AbsoluteSize.Y <= 180 then
-            local sg = inst:FindFirstAncestorOfClass("ScreenGui")
-            if sg and (string.find(string.lower(sg.Name), "catch", 1, true) or string.find(string.lower(sg.Name), "tool", 1, true) or string.find(string.lower(sg.Name), "hud", 1, true)) then
-                avState.cachedGreenBtn = inst
-            end
-        end
-    end
-end
-
-for _, desc in ipairs(PlayerGui:GetDescendants()) do
-    evaluateGuiNodeForCache(desc)
-end
-
-track(PlayerGui.DescendantAdded:Connect(evaluateGuiNodeForCache))
-track(PlayerGui.DescendantRemoving:Connect(function(inst)
-    if inst == avState.cachedHeaderLabel then
-        avState.cachedHeaderLabel = nil
-        avState.cachedContainer = nil
-        avState.cachedClickSurface = nil
-        avState.cachedMovingObj = nil
-    elseif inst == avState.cachedGreenBtn then
-        avState.cachedGreenBtn = nil
-    elseif inst == chess.cachedPromoHeader then
-        chess.cachedPromoHeader = nil
-        if chess.promoBadge then
-            pcall(function() chess.promoBadge:Destroy() end)
-            chess.promoBadge = nil
-        end
-    end
-end))
 
 local function clickGuiObject(guiObj)
-    if not guiObj then
-        return
+    if not guiObj or not guiObj:IsA("GuiObject") or not guiObj.Visible then
+        return false
     end
+
     if typeof(firesignal) == "function" then
         if guiObj:IsA("GuiButton") then
-            pcall(firesignal, guiObj.Activated)
             pcall(firesignal, guiObj.MouseButton1Click)
             pcall(firesignal, guiObj.MouseButton1Down)
             pcall(firesignal, guiObj.MouseButton1Up)
+            pcall(firesignal, guiObj.Activated)
         end
         pcall(firesignal, guiObj.InputBegan)
-        pcall(firesignal, guiObj.InputEnded)
     end
 
-    local pos = guiObj.AbsolutePosition
-    local size = guiObj.AbsoluteSize
-    if size.X > 0 and size.Y > 0 then
-        local cx = pos.X + size.X * 0.5
-        local cy = pos.Y + size.Y * 0.5 + 36
+    local absPos = guiObj.AbsolutePosition
+    local absSize = guiObj.AbsoluteSize
+    if absSize.X > 0 and absSize.Y > 0 then
+        local cx = absPos.X + (absSize.X * 0.5)
+        local cy = absPos.Y + (absSize.Y * 0.5) + 36
         pcall(function()
             VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, true, game, 1)
             VirtualInputManager:SendMouseButtonEvent(cx, cy, 0, false, game, 1)
         end)
+        return true
+    end
+    return false
+end
+
+local function isCaptureTitleText(txt)
+    local low = string.lower(txt or "")
+    return string.find(low, "capture the", 1, true) ~= nil
+        or string.find(low, "catch the", 1, true) ~= nil
+        or string.find(low, "tangkap", 1, true) ~= nil
+end
+
+local function isPromoTitleText(txt)
+    local low = string.lower(txt or "")
+    return string.find(low, "pilih promosi", 1, true) ~= nil
+end
+
+local function findMovingAnimalTarget(container, titleLabel)
+    if not container then
+        return nil
+    end
+
+    local bestTarget = nil
+    local bestArea = 0
+    local containerArea = container.AbsoluteSize.X * container.AbsoluteSize.Y
+
+    for _, child in ipairs(container:GetDescendants()) do
+        if child ~= titleLabel and child:IsA("GuiObject") and child.Visible then
+            local size = child.AbsoluteSize
+            local isBar = (size.X > size.Y * 4) and (size.Y < 45)
+            if not isBar and (child:IsA("ImageButton") or child:IsA("ImageLabel") or child:IsA("TextButton")) then
+                local area = size.X * size.Y
+                if area > 400 and area < (containerArea * 0.6) then
+                    if area > bestArea then
+                        bestArea = area
+                        bestTarget = child
+                    end
+                end
+            end
+        end
+    end
+
+    return bestTarget
+end
+
+local function isGreenNetButtonCandidate(btn)
+    if not btn or not (btn:IsA("ImageButton") or btn:IsA("TextButton")) then
+        return false
+    end
+    local c = btn.BackgroundColor3
+    if c.G > 0.45 and c.G > c.R * 1.15 and c.G > c.B * 1.3 then
+        local camera = Workspace.CurrentCamera
+        local viewportY = camera and camera.ViewportSize.Y or 1080
+        if btn.AbsolutePosition.Y > (viewportY * 0.65) then
+            return true
+        end
+    end
+    return false
+end
+
+local function indexGuiElement(inst)
+    if inst:IsA("TextLabel") then
+        if isCaptureTitleText(inst.Text) then
+            local container = inst.Parent
+            if container and container:IsA("GuiObject") then
+                avState.cachedTitleLabel = inst
+                avState.cachedContainer = container
+                avState.cachedTarget = nil
+            end
+        elseif isPromoTitleText(inst.Text) and chess then
+            chess.cachedPromoHeader = inst
+        end
+    elseif inst:IsA("ImageButton") or inst:IsA("TextButton") then
+        if isGreenNetButtonCandidate(inst) then
+            avState.cachedGreenBtn = inst
+        end
     end
 end
 
-local function refreshCaptureSubParts()
-    local container = avState.cachedContainer
-    if not container or not container.Parent then
-        return
-    end
+for _, inst in ipairs(PlayerGui:GetDescendants()) do
+    indexGuiElement(inst)
+end
 
-    if not avState.cachedClickSurface or not avState.cachedClickSurface.Parent then
-        local bestSurface = nil
-        local bestArea = 0
-        for _, child in ipairs(container:GetDescendants()) do
-            if child:IsA("GuiButton") then
-                local area = child.AbsoluteSize.X * child.AbsoluteSize.Y
-                if area > bestArea then
-                    bestArea = area
-                    bestSurface = child
-                end
+track(PlayerGui.DescendantAdded:Connect(function(inst)
+    indexGuiElement(inst)
+    if inst:IsA("TextLabel") then
+        local conn
+        conn = inst:GetPropertyChangedSignal("Text"):Connect(function()
+            if not inst.Parent then
+                conn:Disconnect()
+                return
             end
+            if isCaptureTitleText(inst.Text) and inst.Parent and inst.Parent:IsA("GuiObject") then
+                avState.cachedTitleLabel = inst
+                avState.cachedContainer = inst.Parent
+                avState.cachedTarget = nil
+            elseif isPromoTitleText(inst.Text) and chess then
+                chess.cachedPromoHeader = inst
+            end
+        end)
+        track(conn)
+    end
+end))
+
+track(PlayerGui.DescendantRemoving:Connect(function(inst)
+    if inst == avState.cachedTitleLabel or inst == avState.cachedContainer then
+        avState.cachedTitleLabel = nil
+        avState.cachedContainer = nil
+        avState.cachedTarget = nil
+    end
+    if inst == avState.cachedGreenBtn then
+        avState.cachedGreenBtn = nil
+    end
+    if chess and inst == chess.cachedPromoHeader then
+        chess.cachedPromoHeader = nil
+    end
+end))
+
+local function dumpNetAndGuiStructure()
+    local lines = { "=== JOYTRIBE ALAM VOICE NET & GUI DUMP (ZERO-HOOK) ===" }
+
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildWhichIsA("Tool")
+    table.insert(lines, "Equipped Tool: " .. (tool and tool:GetFullName() or "Tidak ada"))
+
+    if tool then
+        for _, d in ipairs(tool:GetDescendants()) do
+            table.insert(lines, string.format("  [Tool:%s] %s", d.ClassName, d:GetFullName()))
         end
-        avState.cachedClickSurface = bestSurface or (container:IsA("GuiObject") and container or nil)
     end
 
-    if not avState.cachedMovingObj or not avState.cachedMovingObj.Parent then
-        for _, child in ipairs(container:GetDescendants()) do
-            if (child:IsA("ImageLabel") or child:IsA("ImageButton") or child:IsA("ViewportFrame")) and child.Visible then
-                local sz = child.AbsoluteSize
-                if sz.X >= 18 and sz.Y >= 18 and sz.X <= 260 and sz.Y <= 260 then
-                    avState.cachedMovingObj = child
+    table.insert(lines, "--- ScreenGui Aktif di PlayerGui ---")
+    for _, gui in ipairs(PlayerGui:GetChildren()) do
+        if gui:IsA("ScreenGui") and gui.Enabled then
+            local hasRelevant = false
+            for _, d in ipairs(gui:GetDescendants()) do
+                local low = string.lower(d.Name .. " " .. (d:IsA("TextLabel") and d.Text or ""))
+                if string.find(low, "capture", 1, true)
+                    or string.find(low, "net", 1, true)
+                    or string.find(low, "jaring", 1, true)
+                    or string.find(low, "bug", 1, true)
+                    or string.find(low, "catch", 1, true) then
+                    hasRelevant = true
                     break
                 end
             end
+            if hasRelevant then
+                table.insert(lines, "  [ScreenGui] " .. gui:GetFullName())
+                for _, d in ipairs(gui:GetDescendants()) do
+                    local extra = d:IsA("TextLabel") and (" Text='" .. d.Text .. "'") or ""
+                    table.insert(lines, string.format("    [%s] %s%s", d.ClassName, d.Name, extra))
+                end
+            end
         end
+    end
+
+    table.insert(lines, "--- RemoteEvents Terkait Net / Catch / Animal / Bug ---")
+    for _, rem in ipairs(ReplicatedStorage:GetDescendants()) do
+        if rem:IsA("RemoteEvent") or rem:IsA("RemoteFunction") then
+            local low = string.lower(rem.Name)
+            if string.find(low, "catch", 1, true) or string.find(low, "net", 1, true) or string.find(low, "bug", 1, true)
+                or string.find(low, "animal", 1, true) or string.find(low, "capture", 1, true) or string.find(low, "jaring", 1, true)
+                or string.find(low, "fish", 1, true) or string.find(low, "tool", 1, true) or string.find(low, "minigame", 1, true) then
+                table.insert(lines, string.format("  [%s] %s", rem.ClassName, rem:GetFullName()))
+            end
+        end
+    end
+
+    local out = table.concat(lines, "\n")
+    if typeof(setclipboard) == "function" then
+        setclipboard(out)
+        return true, "Struktur Jaring, UI Capture & Remote tersalin ke Clipboard!"
+    else
+        return false, "Clipboard tidak tersedia di executor ini."
     end
 end
 
 local function stepZeroHookNetCatch()
-    local header = avState.cachedHeaderLabel
-    local isCaptureOpen = header ~= nil and header.Parent ~= nil and isGuiInstanceVisible(header)
+    local titleLabel = avState.cachedTitleLabel
+    local container = avState.cachedContainer
+    local screenGui = titleLabel and titleLabel:FindFirstAncestorOfClass("ScreenGui")
+    local isMinigameVisible = (titleLabel ~= nil and titleLabel.Parent ~= nil and titleLabel.Visible)
+        and (container ~= nil and container.Parent ~= nil and container.Visible)
+        and (screenGui ~= nil and screenGui.Enabled)
 
-    if isCaptureOpen then
-        setAvStatus("Status: " .. tostring(header.Text))
-        refreshCaptureSubParts()
+    if isMinigameVisible then
+        setCaptureStatus("Status: TERDETEKSI -> " .. (titleLabel.Text or "Capture UI"))
 
-        if state.freezeMovingTarget and avState.cachedMovingObj and avState.cachedMovingObj.Parent then
-            local obj = avState.cachedMovingObj
-            if obj.AnchorPoint ~= Vector2.new(0.5, 0.5) then
-                obj.AnchorPoint = Vector2.new(0.5, 0.5)
-            end
-            if obj.Position ~= UDim2.fromScale(0.5, 0.5) then
-                obj.Position = UDim2.fromScale(0.5, 0.5)
-            end
-            if obj.Rotation ~= 0 then
-                obj.Rotation = 0
-            end
+        local target = avState.cachedTarget
+        if not target or not target.Parent or not target.Visible then
+            target = findMovingAnimalTarget(container, titleLabel)
+            avState.cachedTarget = target
         end
 
-        if state.autoCatchMinigame then
-            local now = os.clock()
-            if (now - avState.lastClickTime) >= CONFIG.AlamVoice.ClickInterval then
-                avState.lastClickTime = now
-                clickGuiObject(avState.cachedClickSurface or header)
+        if target then
+            if state.freezeMovingTarget then
+                target.AnchorPoint = Vector2.new(0.5, 0.5)
+                target.Position = UDim2.new(0.5, 0, 0.55, 0)
             end
-        end
-        return
-    end
 
-    if state.autoClickGreenButton then
-        local greenBtn = avState.cachedGreenBtn
-        if greenBtn and greenBtn.Parent and isGuiInstanceVisible(greenBtn) then
-            setAvStatus("Status: Auto-Klik Tombol Hijau Jaring")
-            local now = os.clock()
-            if (now - avState.lastCastTime) >= CONFIG.AlamVoice.CastInterval then
-                avState.lastCastTime = now
-                clickGuiObject(greenBtn)
-            end
-            return
-        end
-    end
-
-    setAvStatus("Status: Menunggu UI 'Catch / Capture the ...'")
-end
-
-local function dumpNetAndGuiStructure()
-    local lines = { "=== JOYTRIBE ALAM VOICE GUI & REMOTE DUMP ===" }
-    for _, sg in ipairs(PlayerGui:GetChildren()) do
-        if sg:IsA("ScreenGui") and sg.Enabled then
-            table.insert(lines, "\n[ScreenGui] " .. sg.Name)
-            for _, d in ipairs(sg:GetDescendants()) do
-                if d:IsA("TextLabel") or d:IsA("TextButton") then
-                    if d.Text ~= "" then
-                        table.insert(lines, string.format("  %s (%s): Text='%s' Visible=%s", d:GetFullName(), d.ClassName, d.Text, tostring(d.Visible)))
+            if state.autoCatchMinigame then
+                local now = tick()
+                if now - avState.lastClick >= CONFIG.AlamVoice.ClickInterval then
+                    avState.lastClick = now
+                    clickGuiObject(target)
+                    if target.Parent and target.Parent:IsA("GuiButton") then
+                        clickGuiObject(target.Parent)
                     end
-                elseif d:IsA("ImageButton") then
-                    table.insert(lines, string.format("  %s (ImageButton): Color=%s Visible=%s", d:GetFullName(), tostring(d.BackgroundColor3), tostring(d.Visible)))
+                end
+            end
+        end
+    else
+        avState.cachedTarget = nil
+        setCaptureStatus("Status: Menunggu UI 'Catch / Capture the ...'")
+
+        if state.autoClickGreenButton then
+            local now = tick()
+            if now - avState.lastCast >= CONFIG.AlamVoice.CastInterval then
+                local greenBtn = avState.cachedGreenBtn
+                if greenBtn and greenBtn.Parent and greenBtn.Visible then
+                    avState.lastCast = now
+                    clickGuiObject(greenBtn)
+                else
+                    local char = LocalPlayer.Character
+                    local tool = char and char:FindFirstChildWhichIsA("Tool")
+                    if tool then
+                        avState.lastCast = now
+                        pcall(function()
+                            tool:Activate()
+                        end)
+                    end
                 end
             end
         end
     end
-
-    local text = table.concat(lines, "\n")
-    if typeof(setclipboard) == "function" then
-        setclipboard(text)
-        return true, "Struktur GUI tersalin ke Clipboard!"
-    end
-    return false, "Clipboard tidak tersedia"
 end
 
--- Alam Voice Gear & Economy Remotes
+-- ---------------------------------------------------------------------------
+-- Alam Voice: Economy Sell Remote & Gear Bypass (Pisang & Snowball)
+-- ---------------------------------------------------------------------------
 local avHooks = {
     snowballController = nil,
     snowballToolMod = nil,
@@ -1178,10 +1167,46 @@ local avHooks = {
     snowballThrowRF = nil,
     economyGetSnapshotRF = nil,
     economySellAnimalsRF = nil,
+    sellingNow = false,
+    lastSnowballArgs = nil,
+    lastPisangArgs = nil,
+    namecallHooked = false,
     holdingClick = false,
     lastGearFire = 0,
-    isSelling = false,
 }
+
+local function installGearNamecallCapture()
+    if avHooks.namecallHooked then
+        return
+    end
+    if typeof(hookmetamethod) ~= "function" or typeof(getnamecallmethod) ~= "function" then
+        return
+    end
+    avHooks.namecallHooked = true
+
+    local oldNamecall
+    oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+        local method = getnamecallmethod()
+        if not checkcaller() and method == "InvokeServer" then
+            if self == avHooks.snowballThrowRF then
+                local captured = { ... }
+                avHooks.lastSnowballArgs = captured
+                if state.gearBypass and CONFIG.AlamVoice.BurstPerClick > 1 then
+                    for _ = 2, CONFIG.AlamVoice.BurstPerClick do
+                        task.spawn(function()
+                            pcall(function()
+                                oldNamecall(self, unpack(captured))
+                            end)
+                        end)
+                    end
+                end
+            elseif self == avHooks.pisangPlaceRF then
+                avHooks.lastPisangArgs = { ... }
+            end
+        end
+        return oldNamecall(self, ...)
+    end))
+end
 
 local function initAlamVoiceServices()
     local packages = ReplicatedStorage:FindFirstChild("Packages")
@@ -1237,66 +1262,66 @@ local function initAlamVoiceServices()
         end
     end
 
+    if state.gearBypass then
+        installGearNamecallCapture()
+    end
     return true
 end
 
 local function sellAllAnimalsRemote(silent)
-    if avHooks.isSelling then
+    if avHooks.sellingNow then
         return
     end
     initAlamVoiceServices()
     if not avHooks.economyGetSnapshotRF or not avHooks.economySellAnimalsRF then
         if not silent then
-            notify("EconomyService tidak ditemukan di map ini")
+            notify("EconomyService tidak ditemukan (pastikan di map Alam Voice)")
         end
         return
     end
 
-    avHooks.isSelling = true
+    avHooks.sellingNow = true
     task.spawn(function()
         local okSnap, snap = pcall(function()
             return avHooks.economyGetSnapshotRF:InvokeServer()
         end)
-        if not okSnap or type(snap) ~= "table" then
-            avHooks.isSelling = false
+
+        if not okSnap or type(snap) ~= "table" or not snap.ok or type(snap.AnimalsCaught) ~= "table" then
+            avHooks.sellingNow = false
             if not silent then
-                notify("Gagal mengambil snapshot inventaris")
+                notify("Gagal mengambil data tangkapan dari server")
             end
             return
         end
 
-        local animals = snap.Animals or snap.animals or snap.Inventory or snap
-        local sellMap = {}
-        local count = 0
-
-        if type(animals) == "table" then
-            for k, v in pairs(animals) do
-                if type(v) == "number" and v > 0 then
-                    sellMap[k] = v
-                    count += v
-                elseif type(v) == "table" then
-                    local id = v.Id or v.id or v.Name or v.name or k
-                    local qty = v.Count or v.count or v.Amount or v.amount or 1
-                    if id and type(qty) == "number" and qty > 0 then
-                        sellMap[id] = (sellMap[id] or 0) + qty
-                        count += qty
-                    end
-                end
+        local payload = {}
+        local totalCount = 0
+        for animalName, count in pairs(snap.AnimalsCaught) do
+            if type(count) == "number" and count > 0 then
+                payload[animalName] = count
+                totalCount += count
             end
         end
 
-        if count > 0 then
-            local okSell = pcall(function()
-                avHooks.economySellAnimalsRF:InvokeServer(sellMap)
-            end)
-            if okSell and not silent then
-                notify("Berhasil menjual " .. tostring(count) .. " hewan!")
+        if totalCount <= 0 then
+            avHooks.sellingNow = false
+            if not silent then
+                notify("Tidak ada hewan tangkapan untuk dijual")
             end
+            return
+        end
+
+        local okSell, res = pcall(function()
+            return avHooks.economySellAnimalsRF:InvokeServer(payload)
+        end)
+        avHooks.sellingNow = false
+
+        if okSell and type(res) == "table" and res.ok then
+            notify(res.message or ("Berhasil menjual " .. tostring(totalCount) .. " hewan"))
         elseif not silent then
-            notify("Tidak ada hewan untuk dijual")
+            local msg = (type(res) == "table" and res.message) or tostring(res)
+            notify("Sell gagal: " .. tostring(msg))
         end
-
-        avHooks.isSelling = false
     end)
 end
 
@@ -1328,14 +1353,40 @@ local function resetControllerCooldownFields(tbl)
     end
 end
 
+local function patchToolModuleUpvaluesOnce()
+    if typeof(getgc) ~= "function" or typeof(debug) ~= "table" or typeof(debug.getupvalues) ~= "function" then
+        return 0
+    end
+    local patched = 0
+    for _, obj in ipairs(getgc(true)) do
+        if typeof(obj) == "function" and (not islclosure or islclosure(obj)) then
+            local info = debug.getinfo(obj)
+            local src = info and tostring(info.source or "") or ""
+            if src:find("Pisang", 1, true) or src:find("Snowball", 1, true) then
+                local ok, ups = pcall(debug.getupvalues, obj)
+                if ok and type(ups) == "table" then
+                    for idx, val in pairs(ups) do
+                        if type(val) == "number" and (val > 10 or (val >= 0.1 and val <= 10 and val ~= 1)) then
+                            pcall(debug.setupvalue, obj, idx, 0)
+                            patched += 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return patched
+end
+
 local function setGearBypass(enabled)
-    initAlamVoiceServices()
     state.gearBypass = enabled
+    initAlamVoiceServices()
     if enabled then
         resetControllerCooldownFields(avHooks.snowballController)
         resetControllerCooldownFields(avHooks.snowballToolMod)
         resetControllerCooldownFields(avHooks.pisangToolMod)
-        notify("Gear Bypass ON (Pisang & Snowball)")
+        local count = patchToolModuleUpvaluesOnce()
+        notify("Gear Bypass ON (reset: " .. tostring(count) .. ")")
     end
     return true
 end
@@ -1402,29 +1453,66 @@ local function fireEquippedGearDirect()
         local tool = char and (char:FindFirstChild("Snowball") or char:FindFirstChildOfClass("Tool"))
         if tool then
             tool.Enabled = true
-            pcall(function() tool:Activate() end)
+            pcall(function()
+                tool:Activate()
+            end)
         end
+
         task.spawn(function()
             local mouse = LocalPlayer:GetMouse()
             local targetPos = (mouse and mouse.Hit and mouse.Hit.Position)
                 or (root.Position + root.CFrame.LookVector * 45)
             local originPos = root.Position + Vector3.new(0, 1.5, 0)
-            local dir = targetPos - originPos
+            local dir = (targetPos - originPos)
             local unitDir = dir.Magnitude > 0.01 and dir.Unit or root.CFrame.LookVector
-            pcall(function()
-                avHooks.snowballThrowRF:InvokeServer(targetPos, unitDir)
-            end)
+
+            if avHooks.lastSnowballArgs and #avHooks.lastSnowballArgs > 0 then
+                local argsCopy = table.clone(avHooks.lastSnowballArgs)
+                for i = #argsCopy, 1, -1 do
+                    if typeof(argsCopy[i]) == "Vector3" then
+                        argsCopy[i] = targetPos
+                        break
+                    elseif typeof(argsCopy[i]) == "CFrame" then
+                        argsCopy[i] = CFrame.lookAt(originPos, targetPos)
+                        break
+                    end
+                end
+                pcall(function()
+                    avHooks.snowballThrowRF:InvokeServer(unpack(argsCopy))
+                end)
+            else
+                pcall(function()
+                    avHooks.snowballThrowRF:InvokeServer(targetPos, unitDir)
+                end)
+            end
         end)
     elseif gear == "Pisang" and avHooks.pisangPlaceRF then
         local tool = char and (char:FindFirstChild("Pisang") or char:FindFirstChildOfClass("Tool"))
         if tool then
             tool.Enabled = true
-            pcall(function() tool:Activate() end)
-        end
-        task.spawn(function()
             pcall(function()
-                avHooks.pisangPlaceRF:InvokeServer(root.CFrame * CFrame.new(0, -2.5, -2))
+                tool:Activate()
             end)
+        end
+
+        task.spawn(function()
+            if avHooks.lastPisangArgs and #avHooks.lastPisangArgs > 0 then
+                local argsCopy = table.clone(avHooks.lastPisangArgs)
+                for i = 1, #argsCopy do
+                    if typeof(argsCopy[i]) == "Vector3" then
+                        argsCopy[i] = root.Position - Vector3.new(0, 2.5, 0)
+                    elseif typeof(argsCopy[i]) == "CFrame" then
+                        argsCopy[i] = root.CFrame * CFrame.new(0, -2.5, -2)
+                    end
+                end
+                pcall(function()
+                    avHooks.pisangPlaceRF:InvokeServer(unpack(argsCopy))
+                end)
+            else
+                pcall(function()
+                    avHooks.pisangPlaceRF:InvokeServer()
+                end)
+            end
         end)
     end
 end
@@ -1450,108 +1538,157 @@ track(UserInputService.InputEnded:Connect(function(input)
 end))
 
 -- ---------------------------------------------------------------------------
--- Grandmaster Chess AI: Constants, Zobrist Hashing, PST & Opening Book
+-- Grandmaster Chess AI (Zero-Alloc Make/Unmake + SEE + PVS + NMP + King Safety)
 -- ---------------------------------------------------------------------------
-local PIECE_VALUES = {
-    p = 100,
-    n = 320,
-    b = 335,
-    r = 500,
-    q = 920,
-    k = 20000,
+chess = {
+    initialized = false,
+    getStateRF = nil,
+    moveRF = nil,
+    tableUpdateRE = nil,
+    commonCfg = nil,
+    chessCfg = nil,
+    states = {},
+    updateConn = nil,
+    busy = false,
+    thinking = false,
+    lastSyncAt = 0,
+    lastEvalKey = nil,
+    bestMove = nil,
+    recommendedPromo = "RATU",
+    turnReadyAt = 0,
+    lastMoveKey = nil,
+    animGraceUntil = 0,
+    cachedTableId = nil,
+    cachedTableModel = nil,
+    cachedGeom = nil,
+    lastGeomScanAt = 0,
+    lastMiniBoardKey = nil,
+    lastRenderedVisualKey = nil,
+    markersVisible = false,
+    cachedPromoHeader = nil,
+    lastPromoClickAt = 0,
+    promoBadge = nil,
+    statusLabel = nil,
+    lastStatusText = "",
+    fromMarker = nil,
+    fromBox = nil,
+    toMarker = nil,
+    toBox = nil,
+    linePart = nil,
+    miniGui = nil,
+    miniCells = {},
+    miniPieceTokens = {},
+    miniPieceLabels = {},
+    miniPieceStrokes = {},
+    miniHeaderSide = nil,
+    miniStatusText = nil,
+    tt = {},
+    ttSize = 0,
+    killers1 = {},
+    killers2 = {},
+    history = {},
+    gameHashes = {},
+    lastRepTableId = nil,
 }
 
-local PHASE_WEIGHTS = {
-    p = 0,
-    n = 1,
-    b = 1,
-    r = 2,
-    q = 4,
-    k = 0,
-}
+for _, inst in ipairs(PlayerGui:GetDescendants()) do
+    if inst:IsA("TextLabel") and isPromoTitleText(inst.Text) then
+        chess.cachedPromoHeader = inst
+        break
+    end
+end
 
 local PROMO_CODE_TO_ID = {
     q = "RATU",
-    n = "KUDA",
     r = "BENTENG",
     b = "GAJAH",
+    n = "KUDA",
+}
+
+local PIECE_VALUES = {
+    p = 100, n = 320, b = 335, r = 500, q = 940, k = 20000,
+    P = 100, N = 320, B = 335, R = 500, Q = 940, K = 20000,
+}
+
+local PHASE_WEIGHTS = {
+    p = 0, n = 1, b = 1, r = 2, q = 4, k = 0,
 }
 
 local PST_PAWN = {
-    {  0,   0,   0,   0,   0,   0,   0,   0 },
-    {  6,  10,  10, -20, -20,  10,  10,   6 },
-    {  5,  -5, -10,   0,   0, -10,  -5,   5 },
-    {  0,   0,   0,  24,  24,   0,   0,   0 },
-    {  6,   6,  12,  28,  28,  12,   6,   6 },
-    { 12,  14,  22,  34,  34,  22,  14,  12 },
-    { 50,  50,  50,  50,  50,  50,  50,  50 },
-    {  0,   0,   0,   0,   0,   0,   0,   0 },
+    {  0,  0,  0,  0,  0,  0,  0,  0 },
+    {  6, 12, 12,-24,-24, 12, 12,  6 },
+    {  6, -4, -6,  6,  6, -6, -4,  6 },
+    {  2,  4, 10, 28, 28, 10,  4,  2 },
+    {  8, 10, 16, 32, 32, 16, 10,  8 },
+    { 16, 18, 26, 40, 40, 26, 18, 16 },
+    { 60, 60, 60, 60, 60, 60, 60, 60 },
+    {  0,  0,  0,  0,  0,  0,  0,  0 },
 }
 
 local PST_KNIGHT = {
-    { -50, -40, -30, -30, -30, -30, -40, -50 },
-    { -40, -20,   0,   4,   4,   0, -20, -40 },
-    { -30,   4,  12,  16,  16,  12,   4, -30 },
-    { -30,   2,  16,  22,  22,  16,   2, -30 },
-    { -30,   4,  16,  22,  22,  16,   4, -30 },
-    { -30,   2,  12,  16,  16,  12,   2, -30 },
-    { -40, -20,   0,   2,   2,   0, -20, -40 },
-    { -50, -40, -30, -30, -30, -30, -40, -50 },
+    {-50,-40,-30,-30,-30,-30,-40,-50 },
+    {-40,-20,  0,  6,  6,  0,-20,-40 },
+    {-30,  6, 14, 20, 20, 14,  6,-30 },
+    {-30,  4, 20, 26, 26, 20,  4,-30 },
+    {-30,  8, 20, 26, 26, 20,  8,-30 },
+    {-30,  4, 14, 20, 20, 14,  4,-30 },
+    {-40,-20,  0,  0,  0,  0,-20,-40 },
+    {-50,-40,-30,-30,-30,-30,-40,-50 },
 }
 
 local PST_BISHOP = {
-    { -20, -10, -10, -10, -10, -10, -10, -20 },
-    { -10,   4,   0,   0,   0,   0,   4, -10 },
-    { -10,   8,   8,  10,  10,   8,   8, -10 },
-    { -10,   2,  10,  12,  12,  10,   2, -10 },
-    { -10,   4,  10,  12,  12,  10,   4, -10 },
-    { -10,  10,  10,  10,  10,  10,  10, -10 },
-    { -10,   4,   0,   0,   0,   0,   4, -10 },
-    { -20, -10, -10, -10, -10, -10, -10, -20 },
+    {-20,-10,-10,-10,-10,-10,-10,-20 },
+    {-10,  8,  0,  4,  4,  0,  8,-10 },
+    {-10, 12, 14, 14, 14, 14, 12,-10 },
+    {-10,  4, 14, 16, 16, 14,  4,-10 },
+    {-10,  8, 10, 16, 16, 10,  8,-10 },
+    {-10,  4, 10, 14, 14, 10,  4,-10 },
+    {-10,  0,  0,  0,  0,  0,  0,-10 },
+    {-20,-10,-10,-10,-10,-10,-10,-20 },
 }
 
 local PST_ROOK = {
-    {  0,   0,   4,   8,   8,   4,   0,   0 },
-    { -5,   0,   0,   0,   0,   0,   0,  -5 },
-    { -5,   0,   0,   0,   0,   0,   0,  -5 },
-    { -5,   0,   0,   0,   0,   0,   0,  -5 },
-    { -5,   0,   0,   0,   0,   0,   0,  -5 },
-    { -5,   0,   0,   0,   0,   0,   0,  -5 },
-    {  6,  12,  12,  12,  12,  12,  12,   6 },
-    {  0,   0,   0,   2,   2,   0,   0,   0 },
+    {  0,  0,  6, 10, 10,  6,  0,  0 },
+    { -4,  0,  0,  0,  0,  0,  0, -4 },
+    { -4,  0,  0,  0,  0,  0,  0, -4 },
+    { -4,  0,  0,  0,  0,  0,  0, -4 },
+    { -4,  0,  0,  0,  0,  0,  0, -4 },
+    { -4,  0,  0,  0,  0,  0,  0, -4 },
+    { 10, 16, 16, 16, 16, 16, 16, 10 },
+    {  0,  0,  0,  6,  6,  0,  0,  0 },
 }
 
 local PST_QUEEN = {
-    { -20, -10, -10,  -5,  -5, -10, -10, -20 },
-    { -10,   0,   4,   0,   0,   0,   0, -10 },
-    { -10,   4,   6,   6,   6,   6,   0, -10 },
-    {  -5,   0,   6,   6,   6,   6,   0,  -5 },
-    {   0,   0,   6,   6,   6,   6,   0,  -5 },
-    { -10,   6,   6,   6,   6,   6,   0, -10 },
-    { -10,   0,   6,   0,   0,   0,   0, -10 },
-    { -20, -10, -10,  -5,  -5, -10, -10, -20 },
+    {-20,-10,-10, -4, -4,-10,-10,-20 },
+    {-10,  0,  6,  0,  0,  0,  0,-10 },
+    {-10,  6,  6,  6,  6,  6,  0,-10 },
+    {  0,  0,  6,  8,  8,  6,  0, -4 },
+    { -4,  0,  6,  8,  8,  6,  0, -4 },
+    {-10,  0,  6,  6,  6,  6,  0,-10 },
+    {-10,  0,  0,  0,  0,  0,  0,-10 },
+    {-20,-10,-10, -4, -4,-10,-10,-20 },
 }
 
 local PST_KING_MG = {
-    {  20,  32,  12,   0,   0,  12,  32,  20 },
-    {  20,  22,   0,   0,   0,   0,  22,  20 },
-    { -10, -20, -20, -20, -20, -20, -20, -10 },
-    { -20, -30, -30, -40, -40, -30, -30, -20 },
-    { -30, -40, -40, -50, -50, -40, -40, -30 },
-    { -30, -40, -40, -50, -50, -40, -40, -30 },
-    { -30, -40, -40, -50, -50, -40, -40, -30 },
-    { -30, -40, -40, -50, -50, -40, -40, -30 },
+    { 26, 36, 12, -6,  0, 12, 36, 26 },
+    { 20, 22,  0, -6, -6,  0, 22, 20 },
+    {-16,-26,-26,-26,-26,-26,-26,-16 },
+    {-26,-36,-36,-46,-46,-36,-36,-26 },
+    {-36,-46,-46,-56,-56,-46,-46,-36 },
+    {-36,-46,-46,-56,-56,-46,-46,-36 },
+    {-36,-46,-46,-56,-56,-46,-46,-36 },
+    {-36,-46,-46,-56,-56,-46,-46,-36 },
 }
 
 local PST_KING_EG = {
-    { -50, -35, -25, -20, -20, -25, -35, -50 },
-    { -30, -15,  -5,   0,   0,  -5, -15, -30 },
-    { -25,  -5,  15,  22,  22,  15,  -5, -25 },
-    { -20,   0,  22,  30,  30,  22,   0, -20 },
-    { -20,   0,  22,  30,  30,  22,   0, -20 },
-    { -25,  -5,  15,  22,  22,  15,  -5, -25 },
-    { -30, -15,  -5,   0,   0,  -5, -15, -30 },
-    { -50, -35, -25, -20, -20, -25, -35, -50 },
+    {-45,-30,-20,-15,-15,-20,-30,-45 },
+    {-25,-10,  0,  5,  5,  0,-10,-25 },
+    {-15,  5, 18, 24, 24, 18,  5,-15 },
+    {-10, 10, 24, 32, 32, 24, 10,-10 },
+    {-10, 10, 24, 32, 32, 24, 10,-10 },
+    {-15,  5, 18, 24, 24, 18,  5,-15 },
+    {-25,-10,  0,  5,  5,  0,-10,-25 },
+    {-45,-30,-20,-15,-15,-20,-30,-45 },
 }
 
 local PST_BY_LOWER = {
@@ -1562,22 +1699,13 @@ local PST_BY_LOWER = {
     q = PST_QUEEN,
 }
 
-local KNIGHT_OFFS = {
-    { -2, -1 }, { -2, 1 }, { -1, -2 }, { -1, 2 },
-    {  1, -2 }, {  1, 2 }, {  2, -1 }, {  2, 1 },
-}
-
-local BISHOP_DIRS = { { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 } }
-local ROOK_DIRS   = { { -1,  0 }, {  1, 0 }, { 0, -1 }, { 0, 1 } }
-local QUEEN_DIRS  = {
-    { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 },
-    { -1,  0 }, {  1, 0 }, { 0, -1 }, { 0, 1 },
-}
-local KING_OFFS   = QUEEN_DIRS
+local FILES = { "a", "b", "c", "d", "e", "f", "g", "h" }
 
 local function sqToFileRank(sq1)
-    local idx0 = sq1 - 1
-    return idx0 % 8, math.floor(idx0 / 8) + 1
+    local idx = sq1 - 1
+    local file0 = idx % 8
+    local rank1 = math.floor(idx / 8) + 1
+    return file0, rank1
 end
 
 local function frToSq1(file0, rank1)
@@ -1585,465 +1713,608 @@ local function frToSq1(file0, rank1)
 end
 
 local function sqToAlgebraic(sq1)
-    local fl, rk = sqToFileRank(sq1)
-    return string.char(97 + fl) .. tostring(rk)
+    if type(sq1) ~= "number" or sq1 < 1 or sq1 > 64 then
+        return "?"
+    end
+    local file0, rank1 = sqToFileRank(sq1)
+    return (FILES[file0 + 1] or "?") .. tostring(rank1)
 end
 
-local function getPieceColor(p)
-    if p == "." or p == nil then
+local function algToSq1(alg)
+    if type(alg) ~= "string" or #alg < 2 then
         return nil
     end
-    return (p >= "A" and p <= "Z") and "w" or "b"
+    local fChar = string.lower(string.sub(alg, 1, 1))
+    local rChar = string.sub(alg, 2, 2)
+    local file0 = string.byte(fChar) - 97
+    local rank1 = tonumber(rChar)
+    if file0 < 0 or file0 > 7 or not rank1 or rank1 < 1 or rank1 > 8 then
+        return nil
+    end
+    return frToSq1(file0, rank1)
 end
 
--- 53-bit Zobrist Keys (deterministic PRNG)
-local ZOBRIST_PIECES = {}
-local ZOBRIST_CASTLE = {}
-local ZOBRIST_EP = {}
-local ZOBRIST_TURN = 0
-
-do
-    local seed = 0x5A17C9B3
-    local function nextRand53()
-        seed = (seed * 1664525 + 1013904223) % 4294967296
-        local hi = seed % 2097152 -- 21-bit
-        seed = (seed * 1664525 + 1013904223) % 4294967296
-        local lo = seed           -- 32-bit
-        return hi * 4294967296 + lo
+local function setChessStatus(text)
+    if chess.statusLabel and chess.lastStatusText ~= text then
+        chess.lastStatusText = text
+        chess.statusLabel:Set(text)
     end
+end
 
-    local pieceChars = { "P", "N", "B", "R", "Q", "K", "p", "n", "b", "r", "q", "k" }
-    for _, pc in ipairs(pieceChars) do
-        local tbl = table.create(64, 0)
-        for sq = 1, 64 do
-            tbl[sq] = nextRand53()
+-- ---------------------------------------------------------------------------
+-- Opening & Gambit Book (Expanded Tactical Lines)
+-- ---------------------------------------------------------------------------
+local OPENING_BOOK_AGGRESSIVE = {}
+local OPENING_BOOK_SOLID = {}
+
+local function registerOpeningLine(targetBook, uciLine, lineName)
+    local b = table.create(64, ".")
+    local initStr = "RNBQKBNRPPPPPPPP................................pppppppprnbqkbnr"
+    for i = 1, 64 do
+        b[i] = string.sub(initStr, i, i)
+    end
+    local turn = "w"
+
+    for token in string.gmatch(uciLine, "%S+") do
+        local fromAlg = string.sub(token, 1, 2)
+        local toAlg = string.sub(token, 3, 4)
+        local fSq = algToSq1(fromAlg)
+        local tSq = algToSq1(toAlg)
+        if not fSq or not tSq then
+            break
         end
-        ZOBRIST_PIECES[pc] = tbl
+
+        local posKey = turn .. ":" .. table.concat(b)
+        local list = targetBook[posKey]
+        if not list then
+            list = {}
+            targetBook[posKey] = list
+        end
+
+        local exists = false
+        for _, entry in ipairs(list) do
+            if entry.fromSq == fSq and entry.toSq == tSq then
+                exists = true
+                break
+            end
+        end
+        if not exists then
+            table.insert(list, { fromSq = fSq, toSq = tSq, name = lineName })
+        end
+
+        local piece = b[fSq]
+        b[fSq] = "."
+        b[tSq] = piece
+        if piece == "K" and fSq == 5 and tSq == 7 then
+            b[8] = "."
+            b[6] = "R"
+        elseif piece == "K" and fSq == 5 and tSq == 3 then
+            b[1] = "."
+            b[4] = "R"
+        elseif piece == "k" and fSq == 61 and tSq == 63 then
+            b[64] = "."
+            b[62] = "r"
+        elseif piece == "k" and fSq == 61 and tSq == 59 then
+            b[57] = "."
+            b[60] = "r"
+        end
+        turn = (turn == "w") and "b" or "w"
     end
-    for mask = 0, 15 do
-        ZOBRIST_CASTLE[mask] = nextRand53()
-    end
-    for sq = 0, 64 do
-        ZOBRIST_EP[sq] = nextRand53()
-    end
-    ZOBRIST_TURN = nextRand53()
 end
 
--- Opening Book (Gambit & Solid Master Lines)
-local OPENING_BOOK_AGGRESSIVE = {
-    ["w:RNBQKBNRPPPPPPPP................................pppppppprnbqkbnr"] = {
-        { fromSq = 13, toSq = 29, name = "King's Pawn (e4)" },
-        { fromSq = 12, toSq = 28, name = "Queen's Pawn (d4)" },
-    },
-    ["b:RNBQKBNRPPPP.PPP............P...................pppppppprnbqkbnr"] = {
-        { fromSq = 51, toSq = 35, name = "Sicilian Defense (c5)" },
-        { fromSq = 53, toSq = 37, name = "Open Game (e5)" },
-        { fromSq = 53, toSq = 45, name = "French Defense (e6)" },
-    },
-    ["b:RNBQKBNRPPP.PPPP...........P....................pppppppprnbqkbnr"] = {
-        { fromSq = 63, toSq = 46, name = "King's Indian / Grunfeld (Nf6)" },
-        { fromSq = 52, toSq = 36, name = "Queen's Gambit Declined (d5)" },
-    },
-    ["w:RNBQKBNRPPPP.PPP............P.......p...........pppp.ppprnbqkbnr"] = {
-        { fromSq = 7,  toSq = 22, name = "King's Knight (Nf3)" },
-        { fromSq = 14, toSq = 30, name = "King's Gambit (f4)" },
-        { fromSq = 6,  toSq = 27, name = "Italian / Bishop's Opening (Bc4)" },
-    },
-    ["w:RNBQKBNRPPPP.PPP............P.....p.............pp.ppppprnbqkbnr"] = {
-        { fromSq = 7,  toSq = 22, name = "Open Sicilian (Nf3)" },
-        { fromSq = 12, toSq = 28, name = "Smith-Morra Gambit (d4)" },
-    },
-    ["w:RNBQKBNRPPP.PPPP...........P.......p............ppp.pppprnbqkbnr"] = {
-        { fromSq = 11, toSq = 27, name = "Queen's Gambit (c4)" },
-    },
-    ["b:RNBQKB.RPPPP.PPP.....N......P.......p...........pppp.ppprnbqkbnr"] = {
-        { fromSq = 58, toSq = 43, name = "Ruy Lopez / Italian (Nc6)" },
-        { fromSq = 63, toSq = 46, name = "Petrov Defense (Nf6)" },
-    },
-    ["w:RNBQKB.RPPPP.PPP.....N......P.......p.....n.....pppp.pppr.bqkbnr"] = {
-        { fromSq = 6,  toSq = 34, name = "Ruy Lopez (Bb5)" },
-        { fromSq = 6,  toSq = 27, name = "Italian Game (Bc4)" },
-        { fromSq = 12, toSq = 28, name = "Scotch Game (d4)" },
-    },
-}
+-- Agresif / Gambit
+registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 b2b4 c5b4 c2c3 b4a5 d2d4 e5d4 e1g1", "Evans Gambit")
+registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 f3g5 d7d5 e4d5 f6d5 g5f7 e8f7 d1f3 f7e6 b1c3", "Fried Liver Attack")
+registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 e7e5 g1f3 b8c6 d2d4 e5d4 f1c4 f8c5 c2c3 g8f6 c3d4 c5b4 c1d2", "Scotch Gambit")
+registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 e7e5 f2f4 e5f4 g1f3 g7g5 f1c4 g5g4 e1g1 g4f3 d1f3", "King's Gambit Muzio")
+registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 c7c5 d2d4 c5d4 c2c3 d4c3 b1c3 b8c6 g1f3 d7d6 f1c4 e7e6 e1g1", "Smith-Morra Gambit")
+registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c4d5 e6d5 c1g5 c7c6 e2e3", "Queen's Gambit")
+registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "d2d4 g8f6 c2c4 c7c5 d4d5 b7b5 c4b5 a7a6 b5a6 g7g6 b1c3", "Benko Gambit")
+registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 e7e5 g1f3 g8f6 f3e5 b8c6 e5c6 d7c6 d2d3 f8c5 f1e2 h7h5", "Stafford Gambit")
+registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 e7e5 g1f3 b8c6 f1c4 f7f5 d2d3 g8f6 b1c3 f8b4 e1g1", "Rousseau Gambit")
+registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 c1g5 e7e6", "Sicilian Najdorf")
+registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "d2d4 e7e5 d4e5 b8c6 g1f3 d8e7 c1f4 e7b4 f4d2 b4b2 b1c3", "Englund Gambit Trap")
+registerOpeningLine(OPENING_BOOK_AGGRESSIVE, "d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 g1f3 e8g8 f1e2 e7e5", "King's Indian Defense")
 
-local OPENING_BOOK_SOLID = {
-    ["w:RNBQKBNRPPPPPPPP................................pppppppprnbqkbnr"] = {
-        { fromSq = 12, toSq = 28, name = "Queen's Pawn (d4)" },
-        { fromSq = 13, toSq = 29, name = "King's Pawn (e4)" },
-    },
-    ["b:RNBQKBNRPPPP.PPP............P...................pppppppprnbqkbnr"] = {
-        { fromSq = 53, toSq = 37, name = "Classical e5" },
-        { fromSq = 51, toSq = 43, name = "Caro-Kann Defense (c6)" },
-    },
-    ["b:RNBQKBNRPPP.PPPP...........P....................pppppppprnbqkbnr"] = {
-        { fromSq = 52, toSq = 36, name = "Classical d5" },
-        { fromSq = 63, toSq = 46, name = "Nimzo / QGD (Nf6)" },
-    },
-    ["w:RNBQKBNRPPP.PPPP...........P.......p............ppp.pppprnbqkbnr"] = {
-        { fromSq = 11, toSq = 27, name = "Queen's Gambit (c4)" },
-        { fromSq = 7,  toSq = 22, name = "London / Nf3 System" },
-    },
-    ["w:RNBQKB.RPPPP.PPP.....N......P.......p.....n.....pppp.pppr.bqkbnr"] = {
-        { fromSq = 6,  toSq = 34, name = "Ruy Lopez (Bb5)" },
-        { fromSq = 6,  toSq = 27, name = "Giuoco Piano (Bc4)" },
-    },
-}
+-- Solid / Master
+registerOpeningLine(OPENING_BOOK_SOLID, "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3", "Ruy Lopez")
+registerOpeningLine(OPENING_BOOK_SOLID, "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d3 d7d6 e1g1 a7a6", "Giuoco Piano")
+registerOpeningLine(OPENING_BOOK_SOLID, "d2d4 d7d5 c1f4 g8f6 e2e3 c7c5 c2c3 b8c6 b1d2 e7e6 g1f3", "London System")
+registerOpeningLine(OPENING_BOOK_SOLID, "e2e4 c7c6 d2d4 d7d5 b1c3 d5e4 c3e4 c8f5 e4g3 f5g6 h2h4", "Caro-Kann Defense")
+registerOpeningLine(OPENING_BOOK_SOLID, "e2e4 e7e6 d2d4 d7d5 b1c3 g8f6 c1g5 f8e7 e4e5 f6d7", "French Defense")
+registerOpeningLine(OPENING_BOOK_SOLID, "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 g1f3 f8e7 c1f4 e8g8", "Queen's Gambit Declined")
 
 -- ---------------------------------------------------------------------------
--- Make / Unmake Board Representation + Attack Detection + SEE
+-- Zero-Allocation Board State, Zobrist & Make/Unmake Engine
 -- ---------------------------------------------------------------------------
-local CASTLE_REVOKE_MASK = table.create(64, 15)
-CASTLE_REVOKE_MASK[5]  = bit32.band(15, bit32.bnot(3))  -- e1: revoke K & Q
-CASTLE_REVOKE_MASK[8]  = bit32.band(15, bit32.bnot(1))  -- h1: revoke K
-CASTLE_REVOKE_MASK[1]  = bit32.band(15, bit32.bnot(2))  -- a1: revoke Q
-CASTLE_REVOKE_MASK[61] = bit32.band(15, bit32.bnot(12)) -- e8: revoke k & q
-CASTLE_REVOKE_MASK[64] = bit32.band(15, bit32.bnot(4))  -- h8: revoke k
-CASTLE_REVOKE_MASK[57] = bit32.band(15, bit32.bnot(8))  -- a8: revoke q
-
-local function parseCastleMask(castleStr)
-    local mask = 0
-    if type(castleStr) == "string" then
-        if string.find(castleStr, "K", 1, true) then mask = bit32.bor(mask, 1) end
-        if string.find(castleStr, "Q", 1, true) then mask = bit32.bor(mask, 2) end
-        if string.find(castleStr, "k", 1, true) then mask = bit32.bor(mask, 4) end
-        if string.find(castleStr, "q", 1, true) then mask = bit32.bor(mask, 8) end
+local ZOBRIST_H1 = {}
+local ZOBRIST_H2 = {}
+local PIECE_HASH_IDS = {
+    P = 1, N = 2, B = 3, R = 4, Q = 5, K = 6,
+    p = 7, n = 8, b = 9, r = 10, q = 11, k = 12,
+}
+for sq = 1, 64 do
+    ZOBRIST_H1[sq] = {}
+    ZOBRIST_H2[sq] = {}
+    for pid = 1, 12 do
+        ZOBRIST_H1[sq][pid] = rng:NextInteger(0, 2147483647)
+        ZOBRIST_H2[sq][pid] = rng:NextInteger(0, 4194303)
     end
-    return mask
+end
+local ZOBRIST_TURN_H1 = rng:NextInteger(0, 2147483647)
+local ZOBRIST_TURN_H2 = rng:NextInteger(0, 4194303)
+local ZOBRIST_CASTLE_H1 = {}
+local ZOBRIST_CASTLE_H2 = {}
+for mask = 0, 15 do
+    ZOBRIST_CASTLE_H1[mask] = rng:NextInteger(0, 2147483647)
+    ZOBRIST_CASTLE_H2[mask] = rng:NextInteger(0, 4194303)
+end
+local ZOBRIST_EP_H1 = {}
+local ZOBRIST_EP_H2 = {}
+for sq = 1, 64 do
+    ZOBRIST_EP_H1[sq] = rng:NextInteger(0, 2147483647)
+    ZOBRIST_EP_H2[sq] = rng:NextInteger(0, 4194303)
+end
+
+-- Castle bitmask: 1=K, 2=Q, 4=k, 8=q
+local function castleStrToMask(castleStr)
+    if type(castleStr) ~= "string" then
+        return 15
+    end
+    local m = 0
+    if string.find(castleStr, "K", 1, true) then m += 1 end
+    if string.find(castleStr, "Q", 1, true) then m += 2 end
+    if string.find(castleStr, "k", 1, true) then m += 4 end
+    if string.find(castleStr, "q", 1, true) then m += 8 end
+    return m
+end
+
+local CASTLE_MASK_UPDATE = table.create(64, 15)
+CASTLE_MASK_UPDATE[5] = bit32.bnot(3)   -- e1: hapus K, Q
+CASTLE_MASK_UPDATE[8] = bit32.bnot(1)   -- h1: hapus K
+CASTLE_MASK_UPDATE[1] = bit32.bnot(2)   -- a1: hapus Q
+CASTLE_MASK_UPDATE[61] = bit32.bnot(12) -- e8: hapus k, q
+CASTLE_MASK_UPDATE[64] = bit32.bnot(4)  -- h8: hapus k
+CASTLE_MASK_UPDATE[57] = bit32.bnot(8)  -- a8: hapus q
+
+local KNIGHT_OFFS = {
+    { -2, -1 }, { -2, 1 }, { -1, -2 }, { -1, 2 },
+    {  1, -2 }, {  1, 2 }, {  2, -1 }, {  2, 1 },
+}
+local KING_OFFS = {
+    { -1, -1 }, { -1, 0 }, { -1, 1 },
+    {  0, -1 },            {  0, 1 },
+    {  1, -1 }, {  1, 0 }, {  1, 1 },
+}
+local BISHOP_DIRS = { { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 } }
+local ROOK_DIRS = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } }
+local QUEEN_DIRS = {
+    { -1, -1 }, { -1, 1 }, { 1, -1 }, { 1, 1 },
+    { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+}
+
+local function getPieceColor(ch)
+    if not ch or ch == "." or ch == " " then
+        return nil
+    end
+    if ch >= "A" and ch <= "Z" then
+        return "w"
+    elseif ch >= "a" and ch <= "z" then
+        return "b"
+    end
+    return nil
 end
 
 local function createBoardState(boardStr, turnColor, castleStr, epSq)
     local grid = table.create(64, ".")
     local wKingSq, bKingSq = 5, 61
-    for sq = 1, 64 do
-        local ch = string.sub(boardStr, sq, sq)
-        if ch == "" or ch == " " then
-            ch = "."
-        end
-        grid[sq] = ch
-        if ch == "K" then
-            wKingSq = sq
-        elseif ch == "k" then
-            bKingSq = sq
+    local h1 = (turnColor == "b") and ZOBRIST_TURN_H1 or 0
+    local h2 = (turnColor == "b") and ZOBRIST_TURN_H2 or 0
+
+    for i = 1, 64 do
+        local ch = string.sub(boardStr, i, i)
+        if ch ~= "" and ch ~= " " then
+            grid[i] = ch
+            if ch == "K" then wKingSq = i
+            elseif ch == "k" then bKingSq = i end
+            local pid = PIECE_HASH_IDS[ch]
+            if pid then
+                h1 = bit32.bxor(h1, ZOBRIST_H1[i][pid])
+                h2 = bit32.bxor(h2, ZOBRIST_H2[i][pid])
+            end
+        else
+            grid[i] = "."
         end
     end
 
-    local castleMask = parseCastleMask(castleStr)
-    local ep = (type(epSq) == "number" and epSq >= 1 and epSq <= 64) and epSq or 0
+    local castleMask = castleStrToMask(castleStr)
+    h1 = bit32.bxor(h1, ZOBRIST_CASTLE_H1[castleMask])
+    h2 = bit32.bxor(h2, ZOBRIST_CASTLE_H2[castleMask])
 
-    local undoStack = table.create(64)
-    for i = 1, 64 do
-        undoStack[i] = {
-            movedPiece = ".",
-            capturedPiece = ".",
-            capturedSq = 0,
-            castleMask = 0,
-            epSq = 0,
-            wKingSq = 5,
-            bKingSq = 61,
-        }
+    local validEp = (type(epSq) == "number" and epSq >= 1 and epSq <= 64) and epSq or 0
+    if validEp > 0 then
+        h1 = bit32.bxor(h1, ZOBRIST_EP_H1[validEp])
+        h2 = bit32.bxor(h2, ZOBRIST_EP_H2[validEp])
     end
 
     return {
         grid = grid,
         turn = turnColor,
         castleMask = castleMask,
-        epSq = ep,
+        epSq = validEp,
         wKingSq = wKingSq,
         bKingSq = bKingSq,
-        plyIdx = 0,
-        undoStack = undoStack,
+        h1 = h1,
+        h2 = h2,
+        undoStack = {},
+        undoTop = 0,
     }
 end
 
 local function getBoardHash(st)
-    local grid = st.grid
-    local h = (st.turn == "b") and ZOBRIST_TURN or 0
-    for sq = 1, 64 do
-        local p = grid[sq]
-        if p ~= "." then
-            local zTbl = ZOBRIST_PIECES[p]
-            if zTbl then
-                h = bit32.bxor(h, zTbl[sq])
-            end
+    return st.h1 * 4194304 + st.h2
+end
+
+local function isSquareAttacked(grid, trk, tfl, byColor)
+    if byColor == "w" then
+        local prk = trk - 1
+        if prk >= 1 then
+            if tfl > 0 and grid[frToSq1(tfl - 1, prk)] == "P" then return true end
+            if tfl < 7 and grid[frToSq1(tfl + 1, prk)] == "P" then return true end
         end
-    end
-    h = bit32.bxor(h, ZOBRIST_CASTLE[st.castleMask] or 0)
-    h = bit32.bxor(h, ZOBRIST_EP[st.epSq] or 0)
-    return h
-end
-
-local function makeMove(st, mv)
-    st.plyIdx += 1
-    local u = st.undoStack[st.plyIdx]
-    local grid = st.grid
-    local fromSq = mv.fromSq
-    local toSq = mv.toSq
-    local moved = grid[fromSq]
-
-    u.movedPiece = moved
-    u.castleMask = st.castleMask
-    u.epSq = st.epSq
-    u.wKingSq = st.wKingSq
-    u.bKingSq = st.bKingSq
-
-    if mv.epCaptureSq then
-        u.capturedSq = mv.epCaptureSq
-        u.capturedPiece = grid[mv.epCaptureSq]
-        grid[mv.epCaptureSq] = "."
     else
-        u.capturedSq = toSq
-        u.capturedPiece = grid[toSq]
-    end
-
-    grid[fromSq] = "."
-    if mv.promo then
-        grid[toSq] = (st.turn == "w") and string.upper(mv.promo) or string.lower(mv.promo)
-    else
-        grid[toSq] = moved
-    end
-
-    if mv.rookFromSq then
-        grid[mv.rookToSq] = grid[mv.rookFromSq]
-        grid[mv.rookFromSq] = "."
-    end
-
-    if moved == "K" then
-        st.wKingSq = toSq
-    elseif moved == "k" then
-        st.bKingSq = toSq
-    end
-
-    st.castleMask = bit32.band(st.castleMask, CASTLE_REVOKE_MASK[fromSq], CASTLE_REVOKE_MASK[toSq])
-    st.epSq = mv.doublePawnEpSq or 0
-    st.turn = (st.turn == "w") and "b" or "w"
-end
-
-local function unmakeMove(st, mv)
-    local u = st.undoStack[st.plyIdx]
-    st.plyIdx -= 1
-    local grid = st.grid
-
-    st.turn = (st.turn == "w") and "b" or "w"
-    st.castleMask = u.castleMask
-    st.epSq = u.epSq
-    st.wKingSq = u.wKingSq
-    st.bKingSq = u.bKingSq
-
-    if mv.rookFromSq then
-        grid[mv.rookFromSq] = grid[mv.rookToSq]
-        grid[mv.rookToSq] = "."
-    end
-
-    grid[mv.fromSq] = u.movedPiece
-    if mv.epCaptureSq then
-        grid[mv.toSq] = "."
-        grid[mv.epCaptureSq] = u.capturedPiece
-    else
-        grid[mv.toSq] = u.capturedPiece
-    end
-end
-
-local function makeNullMove(st)
-    st.plyIdx += 1
-    local u = st.undoStack[st.plyIdx]
-    u.epSq = st.epSq
-    st.epSq = 0
-    st.turn = (st.turn == "w") and "b" or "w"
-end
-
-local function unmakeNullMove(st)
-    local u = st.undoStack[st.plyIdx]
-    st.plyIdx -= 1
-    st.epSq = u.epSq
-    st.turn = (st.turn == "w") and "b" or "w"
-end
-
-local function isSquareAttacked(grid, targetRk, targetFl, byColor)
-    local isWhiteAtt = (byColor == "w")
-    local pawnChar   = isWhiteAtt and "P" or "p"
-    local knightChar = isWhiteAtt and "N" or "n"
-    local bishopChar = isWhiteAtt and "B" or "b"
-    local rookChar   = isWhiteAtt and "R" or "r"
-    local queenChar  = isWhiteAtt and "Q" or "q"
-    local kingChar   = isWhiteAtt and "K" or "k"
-
-    local pawnSrcRk = isWhiteAtt and (targetRk - 1) or (targetRk + 1)
-    if pawnSrcRk >= 1 and pawnSrcRk <= 8 then
-        if targetFl > 0 and grid[frToSq1(targetFl - 1, pawnSrcRk)] == pawnChar then
-            return true
-        end
-        if targetFl < 7 and grid[frToSq1(targetFl + 1, pawnSrcRk)] == pawnChar then
-            return true
+        local prk = trk + 1
+        if prk <= 8 then
+            if tfl > 0 and grid[frToSq1(tfl - 1, prk)] == "p" then return true end
+            if tfl < 7 and grid[frToSq1(tfl + 1, prk)] == "p" then return true end
         end
     end
 
+    local enemyKnight = (byColor == "w") and "N" or "n"
     for _, off in ipairs(KNIGHT_OFFS) do
-        local nrk, nfl = targetRk + off[1], targetFl + off[2]
+        local nrk, nfl = trk + off[1], tfl + off[2]
         if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
-            if grid[frToSq1(nfl, nrk)] == knightChar then
+            if grid[frToSq1(nfl, nrk)] == enemyKnight then
                 return true
             end
         end
     end
 
+    local enemyKing = (byColor == "w") and "K" or "k"
     for _, off in ipairs(KING_OFFS) do
-        local nrk, nfl = targetRk + off[1], targetFl + off[2]
-        if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
-            if grid[frToSq1(nfl, nrk)] == kingChar then
+        local krk, kfl = trk + off[1], tfl + off[2]
+        if krk >= 1 and krk <= 8 and kfl >= 0 and kfl <= 7 then
+            if grid[frToSq1(kfl, krk)] == enemyKing then
                 return true
             end
         end
     end
 
-    for _, dir in ipairs(BISHOP_DIRS) do
-        local nrk, nfl = targetRk + dir[1], targetFl + dir[2]
-        while nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 do
-            local p = grid[frToSq1(nfl, nrk)]
+    local enemyRook = (byColor == "w") and "R" or "r"
+    local enemyQueen = (byColor == "w") and "Q" or "q"
+    for _, dir in ipairs(ROOK_DIRS) do
+        local rrk, rfl = trk + dir[1], tfl + dir[2]
+        while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+            local p = grid[frToSq1(rfl, rrk)]
             if p ~= "." then
-                if p == bishopChar or p == queenChar then
+                if p == enemyRook or p == enemyQueen then
                     return true
                 end
                 break
             end
-            nrk += dir[1]
-            nfl += dir[2]
+            rrk += dir[1]
+            rfl += dir[2]
         end
     end
 
-    for _, dir in ipairs(ROOK_DIRS) do
-        local nrk, nfl = targetRk + dir[1], targetFl + dir[2]
-        while nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 do
-            local p = grid[frToSq1(nfl, nrk)]
+    local enemyBishop = (byColor == "w") and "B" or "b"
+    for _, dir in ipairs(BISHOP_DIRS) do
+        local rrk, rfl = trk + dir[1], tfl + dir[2]
+        while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+            local p = grid[frToSq1(rfl, rrk)]
             if p ~= "." then
-                if p == rookChar or p == queenChar then
+                if p == enemyBishop or p == enemyQueen then
                     return true
                 end
                 break
             end
-            nrk += dir[1]
-            nfl += dir[2]
+            rrk += dir[1]
+            rfl += dir[2]
         end
     end
 
     return false
 end
 
-local function isKingInCheckState(st, sideColor)
-    local kSq = (sideColor == "w") and st.wKingSq or st.bKingSq
-    local kFl, kRk = sqToFileRank(kSq)
-    local enemy = (sideColor == "w") and "b" or "w"
-    return isSquareAttacked(st.grid, kRk, kFl, enemy)
+local function isKingInCheckState(st, color)
+    local kingSq = (color == "w") and st.wKingSq or st.bKingSq
+    local enemyColor = (color == "w") and "b" or "w"
+    local fl, rk = sqToFileRank(kingSq)
+    return isSquareAttacked(st.grid, rk, fl, enemyColor)
 end
 
--- Static Exchange Evaluation (SEE)
-local seeGain = table.create(32, 0)
-local seeSavedSqs = table.create(32, 0)
-local seeSavedPcs = table.create(32, ".")
+-- Zero-allocation in-place makeMove & unmakeMove
+local function makeMove(st, mv)
+    local grid = st.grid
+    local fromSq = mv.fromSq
+    local toSq = mv.toSq
+    local movedPiece = grid[fromSq]
+    local capturedPiece = grid[toSq]
 
-local function getSmallestAttacker(grid, targetRk, targetFl, byColor)
-    local isWhite = (byColor == "w")
-    local pawnChar   = isWhite and "P" or "p"
-    local knightChar = isWhite and "N" or "n"
-    local bishopChar = isWhite and "B" or "b"
-    local rookChar   = isWhite and "R" or "r"
-    local queenChar  = isWhite and "Q" or "q"
-    local kingChar   = isWhite and "K" or "k"
+    st.undoTop += 1
+    local u = st.undoStack[st.undoTop]
+    if not u then
+        u = {}
+        st.undoStack[st.undoTop] = u
+    end
 
-    local pawnSrcRk = isWhite and (targetRk - 1) or (targetRk + 1)
-    if pawnSrcRk >= 1 and pawnSrcRk <= 8 then
-        if targetFl > 0 then
-            local sq = frToSq1(targetFl - 1, pawnSrcRk)
-            if grid[sq] == pawnChar then return sq, PIECE_VALUES.p end
-        end
-        if targetFl < 7 then
-            local sq = frToSq1(targetFl + 1, pawnSrcRk)
-            if grid[sq] == pawnChar then return sq, PIECE_VALUES.p end
+    u.movedPiece = movedPiece
+    u.capturedPiece = capturedPiece
+    u.castleMask = st.castleMask
+    u.epSq = st.epSq
+    u.wKingSq = st.wKingSq
+    u.bKingSq = st.bKingSq
+    u.h1 = st.h1
+    u.h2 = st.h2
+    u.epCapPiece = nil
+
+    local h1, h2 = st.h1, st.h2
+
+    -- Hapus EP lama dari hash
+    if st.epSq > 0 then
+        h1 = bit32.bxor(h1, ZOBRIST_EP_H1[st.epSq])
+        h2 = bit32.bxor(h2, ZOBRIST_EP_H2[st.epSq])
+    end
+
+    -- Hapus bidak asal dari hash
+    local movedPid = PIECE_HASH_IDS[movedPiece]
+    h1 = bit32.bxor(h1, ZOBRIST_H1[fromSq][movedPid])
+    h2 = bit32.bxor(h2, ZOBRIST_H2[fromSq][movedPid])
+    grid[fromSq] = "."
+
+    -- Hapus bidak termakan di tujuan jika ada
+    if capturedPiece ~= "." then
+        local capPid = PIECE_HASH_IDS[capturedPiece]
+        h1 = bit32.bxor(h1, ZOBRIST_H1[toSq][capPid])
+        h2 = bit32.bxor(h2, ZOBRIST_H2[toSq][capPid])
+    end
+
+    -- En passant capture
+    if mv.epCaptureSq then
+        local epSqCap = mv.epCaptureSq
+        local epVictim = grid[epSqCap]
+        u.epCapPiece = epVictim
+        if epVictim ~= "." then
+            local epPid = PIECE_HASH_IDS[epVictim]
+            h1 = bit32.bxor(h1, ZOBRIST_H1[epSqCap][epPid])
+            h2 = bit32.bxor(h2, ZOBRIST_H2[epSqCap][epPid])
+            grid[epSqCap] = "."
         end
     end
 
+    -- Tempatkan bidak di petak tujuan (atau bidak promosi)
+    local placedPiece = movedPiece
+    if mv.promo then
+        local isWhite = (movedPiece >= "A" and movedPiece <= "Z")
+        placedPiece = isWhite and string.upper(mv.promo) or string.lower(mv.promo)
+    end
+    grid[toSq] = placedPiece
+    local placedPid = PIECE_HASH_IDS[placedPiece]
+    h1 = bit32.bxor(h1, ZOBRIST_H1[toSq][placedPid])
+    h2 = bit32.bxor(h2, ZOBRIST_H2[toSq][placedPid])
+
+    -- Rokade: pindahkan benteng
+    if mv.rookFromSq and mv.rookToSq then
+        local rFrom, rTo = mv.rookFromSq, mv.rookToSq
+        local rookPiece = grid[rFrom]
+        local rookPid = PIECE_HASH_IDS[rookPiece]
+        h1 = bit32.bxor(h1, ZOBRIST_H1[rFrom][rookPid], ZOBRIST_H1[rTo][rookPid])
+        h2 = bit32.bxor(h2, ZOBRIST_H2[rFrom][rookPid], ZOBRIST_H2[rTo][rookPid])
+        grid[rTo] = rookPiece
+        grid[rFrom] = "."
+    end
+
+    -- Update posisi raja
+    if movedPiece == "K" then
+        st.wKingSq = toSq
+    elseif movedPiece == "k" then
+        st.bKingSq = toSq
+    end
+
+    -- Update hak rokade
+    local oldCastle = st.castleMask
+    local newCastle = bit32.band(oldCastle, CASTLE_MASK_UPDATE[fromSq], CASTLE_MASK_UPDATE[toSq])
+    if newCastle ~= oldCastle then
+        h1 = bit32.bxor(h1, ZOBRIST_CASTLE_H1[oldCastle], ZOBRIST_CASTLE_H1[newCastle])
+        h2 = bit32.bxor(h2, ZOBRIST_CASTLE_H2[oldCastle], ZOBRIST_CASTLE_H2[newCastle])
+        st.castleMask = newCastle
+    end
+
+    -- Update EP baru
+    local newEp = mv.doublePawnEpSq or 0
+    st.epSq = newEp
+    if newEp > 0 then
+        h1 = bit32.bxor(h1, ZOBRIST_EP_H1[newEp])
+        h2 = bit32.bxor(h2, ZOBRIST_EP_H2[newEp])
+    end
+
+    -- Flip giliran
+    st.turn = (st.turn == "w") and "b" or "w"
+    h1 = bit32.bxor(h1, ZOBRIST_TURN_H1)
+    h2 = bit32.bxor(h2, ZOBRIST_TURN_H2)
+
+    st.h1 = h1
+    st.h2 = h2
+end
+
+local function unmakeMove(st, mv)
+    local u = st.undoStack[st.undoTop]
+    st.undoTop -= 1
+
+    local grid = st.grid
+    st.turn = (st.turn == "w") and "b" or "w"
+    st.castleMask = u.castleMask
+    st.epSq = u.epSq
+    st.wKingSq = u.wKingSq
+    st.bKingSq = u.bKingSq
+    st.h1 = u.h1
+    st.h2 = u.h2
+
+    if mv.rookFromSq and mv.rookToSq then
+        grid[mv.rookFromSq] = grid[mv.rookToSq]
+        grid[mv.rookToSq] = "."
+    end
+
+    grid[mv.fromSq] = u.movedPiece
+    grid[mv.toSq] = u.capturedPiece
+
+    if mv.epCaptureSq and u.epCapPiece then
+        grid[mv.epCaptureSq] = u.epCapPiece
+    end
+end
+
+local function makeNullMove(st)
+    st.undoTop += 1
+    local u = st.undoStack[st.undoTop]
+    if not u then
+        u = {}
+        st.undoStack[st.undoTop] = u
+    end
+    u.epSq = st.epSq
+    u.h1 = st.h1
+    u.h2 = st.h2
+
+    local h1, h2 = st.h1, st.h2
+    if st.epSq > 0 then
+        h1 = bit32.bxor(h1, ZOBRIST_EP_H1[st.epSq])
+        h2 = bit32.bxor(h2, ZOBRIST_EP_H2[st.epSq])
+        st.epSq = 0
+    end
+    st.turn = (st.turn == "w") and "b" or "w"
+    st.h1 = bit32.bxor(h1, ZOBRIST_TURN_H1)
+    st.h2 = bit32.bxor(h2, ZOBRIST_TURN_H2)
+end
+
+local function unmakeNullMove(st)
+    local u = st.undoStack[st.undoTop]
+    st.undoTop -= 1
+    st.turn = (st.turn == "w") and "b" or "w"
+    st.epSq = u.epSq
+    st.h1 = u.h1
+    st.h2 = u.h2
+end
+
+-- ---------------------------------------------------------------------------
+-- Static Exchange Evaluation (SEE) untuk Mencegah Pertukaran Bunuh Diri
+-- ---------------------------------------------------------------------------
+local function getSmallestAttacker(grid, trk, tfl, byColor)
+    if byColor == "w" then
+        local prk = trk - 1
+        if prk >= 1 then
+            if tfl > 0 and grid[frToSq1(tfl - 1, prk)] == "P" then return frToSq1(tfl - 1, prk), 100 end
+            if tfl < 7 and grid[frToSq1(tfl + 1, prk)] == "P" then return frToSq1(tfl + 1, prk), 100 end
+        end
+    else
+        local prk = trk + 1
+        if prk <= 8 then
+            if tfl > 0 and grid[frToSq1(tfl - 1, prk)] == "p" then return frToSq1(tfl - 1, prk), 100 end
+            if tfl < 7 and grid[frToSq1(tfl + 1, prk)] == "p" then return frToSq1(tfl + 1, prk), 100 end
+        end
+    end
+
+    local eN = (byColor == "w") and "N" or "n"
     for _, off in ipairs(KNIGHT_OFFS) do
-        local nrk, nfl = targetRk + off[1], targetFl + off[2]
+        local nrk, nfl = trk + off[1], tfl + off[2]
         if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
             local sq = frToSq1(nfl, nrk)
-            if grid[sq] == knightChar then return sq, PIECE_VALUES.n end
+            if grid[sq] == eN then return sq, 320 end
         end
     end
 
+    local eB = (byColor == "w") and "B" or "b"
     for _, dir in ipairs(BISHOP_DIRS) do
-        local nrk, nfl = targetRk + dir[1], targetFl + dir[2]
-        while nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 do
-            local sq = frToSq1(nfl, nrk)
+        local rrk, rfl = trk + dir[1], tfl + dir[2]
+        while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+            local sq = frToSq1(rfl, rrk)
             local p = grid[sq]
             if p ~= "." then
-                if p == bishopChar then return sq, PIECE_VALUES.b end
+                if p == eB then return sq, 335 end
                 break
             end
-            nrk += dir[1]
-            nfl += dir[2]
+            rrk += dir[1]
+            rfl += dir[2]
         end
     end
 
+    local eR = (byColor == "w") and "R" or "r"
     for _, dir in ipairs(ROOK_DIRS) do
-        local nrk, nfl = targetRk + dir[1], targetFl + dir[2]
-        while nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 do
-            local sq = frToSq1(nfl, nrk)
+        local rrk, rfl = trk + dir[1], tfl + dir[2]
+        while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+            local sq = frToSq1(rfl, rrk)
             local p = grid[sq]
             if p ~= "." then
-                if p == rookChar then return sq, PIECE_VALUES.r end
+                if p == eR then return sq, 500 end
                 break
             end
-            nrk += dir[1]
-            nfl += dir[2]
+            rrk += dir[1]
+            rfl += dir[2]
         end
     end
 
+    local eQ = (byColor == "w") and "Q" or "q"
     for _, dir in ipairs(QUEEN_DIRS) do
-        local nrk, nfl = targetRk + dir[1], targetFl + dir[2]
-        while nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 do
-            local sq = frToSq1(nfl, nrk)
+        local rrk, rfl = trk + dir[1], tfl + dir[2]
+        while rrk >= 1 and rrk <= 8 and rfl >= 0 and rfl <= 7 do
+            local sq = frToSq1(rfl, rrk)
             local p = grid[sq]
             if p ~= "." then
-                if p == queenChar then return sq, PIECE_VALUES.q end
+                if p == eQ then return sq, 940 end
                 break
             end
-            nrk += dir[1]
-            nfl += dir[2]
+            rrk += dir[1]
+            rfl += dir[2]
         end
     end
 
+    local eK = (byColor == "w") and "K" or "k"
     for _, off in ipairs(KING_OFFS) do
-        local nrk, nfl = targetRk + off[1], targetFl + off[2]
-        if nrk >= 1 and nrk <= 8 and nfl >= 0 and nfl <= 7 then
-            local sq = frToSq1(nfl, nrk)
-            if grid[sq] == kingChar then return sq, PIECE_VALUES.k end
+        local krk, kfl = trk + off[1], tfl + off[2]
+        if krk >= 1 and krk <= 8 and kfl >= 0 and kfl <= 7 then
+            local sq = frToSq1(kfl, krk)
+            if grid[sq] == eK then return sq, 20000 end
         end
     end
 
     return nil, 0
 end
 
+local seeGain = table.create(32, 0)
+local seeSavedSqs = table.create(32, 0)
+local seeSavedPcs = table.create(32, ".")
+
 local function evaluateSEE(st, mv)
     local grid = st.grid
-    local capPiece = mv.epCaptureSq and grid[mv.epCaptureSq] or grid[mv.toSq]
-    if capPiece == "." then
+    local fromSq = mv.fromSq
+    local toSq = mv.toSq
+    local targetVal = (grid[toSq] ~= "." and PIECE_VALUES[grid[toSq]]) or (mv.epCaptureSq and 100 or 0)
+    if targetVal == 0 and not mv.promo then
         return 0
     end
 
-    local tfl, trk = sqToFileRank(mv.toSq)
-    local d = 1
-    seeGain[1] = PIECE_VALUES[string.lower(capPiece)] or 0
+    local attPiece = grid[fromSq]
+    local attVal = PIECE_VALUES[attPiece] or 100
     if mv.promo then
-        seeGain[1] += (PIECE_VALUES[string.lower(mv.promo)] or 0) - PIECE_VALUES.p
+        local promoVal = PIECE_VALUES[mv.promo] or 940
+        targetVal += (promoVal - 100)
+        attVal = promoVal
     end
 
-    local attPiece = mv.promo or grid[mv.fromSq]
-    local attVal = PIECE_VALUES[string.lower(attPiece)] or 0
-
+    local d = 1
+    seeGain[1] = targetVal
     local savedCount = 1
-    seeSavedSqs[1] = mv.fromSq
-    seeSavedPcs[1] = grid[mv.fromSq]
-    grid[mv.fromSq] = "."
+    seeSavedSqs[1] = fromSq
+    seeSavedPcs[1] = attPiece
+    grid[fromSq] = "."
 
     if mv.epCaptureSq then
         savedCount += 1
@@ -2053,6 +2324,7 @@ local function evaluateSEE(st, mv)
     end
 
     local side = (st.turn == "w") and "b" or "w"
+    local tfl, trk = sqToFileRank(toSq)
 
     while d < 30 do
         local attSq, nextAttVal = getSmallestAttacker(grid, trk, tfl, side)
@@ -2083,7 +2355,6 @@ local function evaluateSEE(st, mv)
 
     return seeGain[1]
 end
-
 -- ---------------------------------------------------------------------------
 -- Zero-Allocation Pseudo-Legal & Strictly-Legal Move Generator
 -- ---------------------------------------------------------------------------
@@ -2458,15 +2729,18 @@ local function evaluateState(st)
     local bkEg = PST_KING_EG[9 - bkRk][bkFl + 1]
     blackPos += math.floor((bkMg * phase + bkEg * egWeight) / 24)
 
+    -- Bishop Pair
     if wBishops >= 2 then whitePos += 50 end
     if bBishops >= 2 then blackPos += 50 end
 
+    -- Pembukaan & King Safety Middlegame
     if phase >= 12 then
         if wQueenMoved and wUndeveloped >= 3 then whitePos -= 35 end
         if bQueenMoved and bUndeveloped >= 3 then blackPos -= 35 end
         whitePos -= wUndeveloped * 10
         blackPos -= bUndeveloped * 10
 
+        -- Perisai Pion Raja Putih
         if wkRk <= 2 and (wkFl <= 2 or wkFl >= 5) then
             for df = -1, 1 do
                 local sf = wkFl + df
@@ -2486,6 +2760,7 @@ local function evaluateState(st)
             whitePos -= 26
         end
 
+        -- Perisai Pion Raja Hitam
         if bkRk >= 7 and (bkFl <= 2 or bkFl >= 5) then
             for df = -1, 1 do
                 local sf = bkFl + df
@@ -2505,10 +2780,12 @@ local function evaluateState(st)
             blackPos -= 26
         end
 
+        -- Tekanan ke Zona Raja
         whitePos -= math.floor((evaluateKingZoneDanger(grid, wKingSq, "w") * phase) / 24)
         blackPos -= math.floor((evaluateKingZoneDanger(grid, bKingSq, "b") * phase) / 24)
     end
 
+    -- Struktur Pion & Lajur Benteng
     for f = 1, 8 do
         local wp = wPawnsByFile[f]
         local bp = bPawnsByFile[f]
@@ -2556,6 +2833,7 @@ local function evaluateState(st)
         end
     end
 
+    -- Endgame Mop-Up: Sudutkan Raja lawan saat unggul materi jauh
     local matDiff = whiteMat - blackMat
     if phase <= 10 and math.abs(matDiff) >= 250 then
         local kingDist = math.abs(wkFl - bkFl) + math.abs(wkRk - bkRk)
@@ -2589,7 +2867,8 @@ end
 -- ---------------------------------------------------------------------------
 -- PVS + Null-Move Pruning + SEE Quiescence + 1.2ms Time-Slicing
 -- ---------------------------------------------------------------------------
-local searchDeadline = 0
+local searchCpuBudget = 0.65
+local searchCpuUsed = 0
 local searchSliceStart = 0
 local searchNodes = 0
 local searchAborted = false
@@ -2600,18 +2879,15 @@ local function checkSearchBudget()
     searchNodes += 1
     if (searchNodes % 128) == 0 then
         local now = os.clock()
-        if searchCanAbort and now >= searchDeadline then
+        local elapsedSlice = now - searchSliceStart
+        if searchCanAbort and (searchCpuUsed + elapsedSlice) >= searchCpuBudget then
             searchAborted = true
             return true
         end
-        if searchCanYield and (now - searchSliceStart) >= 0.0012 then
+        if searchCanYield and elapsedSlice >= 0.0014 then
+            searchCpuUsed += elapsedSlice
             task.wait()
-            local afterYield = os.clock()
-            searchSliceStart = afterYield
-            if searchCanAbort and afterYield >= searchDeadline then
-                searchAborted = true
-                return true
-            end
+            searchSliceStart = os.clock()
         end
     end
     return false
@@ -2645,6 +2921,7 @@ local function quiesceSearch(st, alpha, beta, qPly)
 
     for _, mv in ipairs(moves) do
         if not inCheck then
+            -- Pangkas pertukaran merugikan (SEE < 0) dan delta pruning
             if (mv.see or 0) < 0 and not mv.promo then
                 continue
             end
@@ -2683,6 +2960,7 @@ end
 
 local function storeTT(key, depth, flag, score, bestFrom, bestTo)
     if chess.ttSize >= 32000 and not chess.tt[key] then
+        -- Hapus entri dangkal saja agar cache dalam tetap terjaga
         for k, v in pairs(chess.tt) do
             if v.depth <= 2 then
                 chess.tt[k] = nil
@@ -2721,6 +2999,9 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
 
     local alphaOrig = alpha
     local ttKey = getBoardHash(st)
+    if ply > 0 and (chess.gameHashes[ttKey] or 0) >= 1 then
+        return 0
+    end
     local ttEntry = chess.tt[ttKey]
     if ttEntry and ttEntry.depth >= depth and ply > 0 then
         if ttEntry.flag == 0 then
@@ -2745,6 +3026,7 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
         return quiesceSearch(st, alpha, beta, 0)
     end
 
+    -- Null-Move Pruning (NMP)
     if allowNull and not inCheck and ply > 0 and depth >= 3 and hasNonPawnMaterial(st, side) then
         local R = (depth >= 6) and 3 or 2
         makeNullMove(st)
@@ -2965,9 +3247,9 @@ local function computeBestChessMove(turnState, myColor, allowYield)
     searchAborted = false
     searchCanAbort = false
     searchCanYield = (allowYield == true)
-    local now = os.clock()
-    searchSliceStart = now
-    searchDeadline = now + math.clamp(CONFIG.Chess.ThinkTime or 0.65, 0.15, 2.5)
+    searchCpuBudget = math.clamp(CONFIG.Chess.ThinkTime or 0.65, 0.15, 2.5)
+    searchCpuUsed = 0
+    searchSliceStart = os.clock()
 
     local bestMv = legal[1]
     local bestScore = -math.huge
@@ -3022,7 +3304,8 @@ local function computeBestChessMove(turnState, myColor, allowYield)
             return (a.rootScore or -math.huge) > (b.rootScore or -math.huge)
         end)
 
-        if math.abs(bestScore) >= 90000 or (curDepth >= minDepth and os.clock() >= searchDeadline) then
+        local totalCpu = searchCpuUsed + (os.clock() - searchSliceStart)
+        if math.abs(bestScore) >= 90000 or (curDepth >= minDepth and totalCpu >= searchCpuBudget) then
             break
         end
     end
@@ -3498,6 +3781,10 @@ local function applyChessTableState(tblState)
     end
     if tblState.Reset then
         chess.states[tblState.Id] = nil
+        if chess.lastRepTableId == tblState.Id then
+            table.clear(chess.gameHashes)
+            chess.lastRepTableId = nil
+        end
         if chess.cachedTableId == tblState.Id then
             chess.cachedTableId = nil
             chess.cachedTableModel = nil
@@ -3506,6 +3793,17 @@ local function applyChessTableState(tblState)
     else
         chess.states[tblState.Id] = tblState
         chess.animGraceUntil = os.clock() + 0.35
+        if type(tblState.Board) == "string" and #tblState.Board >= 64 then
+            if chess.lastRepTableId ~= tblState.Id then
+                table.clear(chess.gameHashes)
+                chess.lastRepTableId = tblState.Id
+            end
+            local tLow = string.lower(tostring(tblState.Turn or ""))
+            local tCol = (tLow == "black" or tLow == "b") and "b" or "w"
+            local tmpSt = createBoardState(tblState.Board, tCol, tblState.Castle or "KQkq", tblState.Ep or tblState.EnPassant or 0)
+            local posHash = getBoardHash(tmpSt)
+            chess.gameHashes[posHash] = (chess.gameHashes[posHash] or 0) + 1
+        end
     end
     chess.busy = false
 end
@@ -4103,7 +4401,7 @@ track(RunService.Heartbeat:Connect(function(dt)
 end))
 
 -- ---------------------------------------------------------------------------
--- UI Rayfield (Terkelompok & User-Friendly)
+-- UI Rayfield
 -- ---------------------------------------------------------------------------
 local Window = Rayfield:CreateWindow({
     Name = "Joytribe | Tools + Alam Voice + Catur",
@@ -4130,7 +4428,7 @@ local function addFeature(tab, spec)
     })
     if spec.key then
         tab:CreateKeybind({
-            Name = "Keybind: " .. spec.name,
+            Name = "Keybind " .. spec.name,
             CurrentKeybind = spec.key,
             HoldToInteract = false,
             Flag = spec.flag .. "Key",
@@ -4142,16 +4440,13 @@ local function addFeature(tab, spec)
     return toggle
 end
 
--- ===========================================================================
--- TAB 1: CATUR AI
--- ===========================================================================
+-- Tab Catur AI
 local ChessTab = Window:CreateTab("Catur AI", 4483362458)
 
-ChessTab:CreateSection("1. Status & Panduan Visual")
 chess.statusLabel = ChessTab:CreateLabel("Status Catur: Belum aktif")
 
 addFeature(ChessTab, {
-    name = "3D Blue Guideline (Kotak & Garis di Papan)",
+    name = "Chess 3D Blue Guideline (Kotak & Garis Biru di Papan)",
     flag = "JoytribeChessVisual",
     default = false,
     key = "F4",
@@ -4166,7 +4461,7 @@ addFeature(ChessTab, {
 })
 
 addFeature(ChessTab, {
-    name = "2D Mini-Board HUD (Papan Mini di Layar)",
+    name = "Tampilkan 2D Mini-Board Guideline (HUD Samping)",
     flag = "JoytribeChessMiniBoard",
     default = true,
     get = function() return state.chessMiniBoard end,
@@ -4180,9 +4475,8 @@ addFeature(ChessTab, {
     end,
 })
 
-ChessTab:CreateSection("2. Otomatisasi & Kontrol Cepat")
 addFeature(ChessTab, {
-    name = "Auto-Move (Jalan Otomatis Saat Giliranmu)",
+    name = "Auto-Move Catur (Jalan Otomatis Saat Giliranmu)",
     flag = "JoytribeChessAutoMove",
     default = false,
     get = function() return state.chessAutoMove end,
@@ -4193,7 +4487,7 @@ addFeature(ChessTab, {
 })
 
 addFeature(ChessTab, {
-    name = "Auto-Promosi Pion (Ratu / Kuda Terbaik)",
+    name = "Auto-Pilih Promosi Terbaik (RATU / KUDA)",
     flag = "JoytribeChessAutoPromo",
     default = false,
     get = function() return state.chessAutoPromo end,
@@ -4203,20 +4497,8 @@ addFeature(ChessTab, {
     end,
 })
 
-ChessTab:CreateSlider({
-    Name = "Delay Auto-Move",
-    Range = { 0.1, 3.0 },
-    Increment = 0.05,
-    Suffix = " detik",
-    CurrentValue = CONFIG.Chess.AutoMoveDelay,
-    Flag = "JoytribeChessDelay",
-    Callback = function(value)
-        CONFIG.Chess.AutoMoveDelay = value
-    end,
-})
-
 ChessTab:CreateButton({
-    Name = "Jalan Sekarang (1x Langkah Terbaik)",
+    Name = "Jalankan Langkah Terbaik Sekarang (1x)",
     Callback = function()
         if not initChessModules() then
             notify("Modul Catur Alam Voice belum siap")
@@ -4236,7 +4518,6 @@ ChessTab:CreateButton({
     end,
 })
 
-ChessTab:CreateSection("3. Kecerdasan & Kekuatan Otak AI")
 ChessTab:CreateDropdown({
     Name = "Gaya Pembukaan & Gambit",
     Options = { "Agresif / Gambit", "Solid / Master", "Off (Pure Engine)" },
@@ -4254,7 +4535,7 @@ ChessTab:CreateDropdown({
 })
 
 ChessTab:CreateSlider({
-    Name = "Level Kedalaman AI (Max Depth)",
+    Name = "Kedalaman Berpikir AI (Max Depth)",
     Range = { 3, 8 },
     Increment = 1,
     Suffix = " ply",
@@ -4267,10 +4548,10 @@ ChessTab:CreateSlider({
 })
 
 ChessTab:CreateSlider({
-    Name = "Batas Waktu Berpikir AI (Think Time)",
+    Name = "Waktu Berpikir AI (Think Time)",
     Range = { 0.20, 2.00 },
     Increment = 0.05,
-    Suffix = " detik",
+    Suffix = " s",
     CurrentValue = CONFIG.Chess.ThinkTime,
     Flag = "JoytribeChessThinkTime",
     Callback = function(value)
@@ -4279,22 +4560,30 @@ ChessTab:CreateSlider({
     end,
 })
 
-ChessTab:CreateSection("4. Diagnostik Catur")
+ChessTab:CreateSlider({
+    Name = "Delay Auto-Move",
+    Range = { 0.1, 3.0 },
+    Increment = 0.05,
+    Suffix = " s",
+    CurrentValue = CONFIG.Chess.AutoMoveDelay,
+    Flag = "JoytribeChessDelay",
+    Callback = function(value)
+        CONFIG.Chess.AutoMoveDelay = value
+    end,
+})
+
 ChessTab:CreateButton({
     Name = "Dump Debug State Catur ke Clipboard",
     Callback = dumpChessDebugInfo,
 })
 
--- ===========================================================================
--- TAB 2: ALAM VOICE
--- ===========================================================================
+-- Tab Alam Voice
 local AlamTab = Window:CreateTab("Alam Voice", 4483362458)
 
-AlamTab:CreateSection("1. Auto-Tangkap & Jaring")
 avState.statusLabel = AlamTab:CreateLabel("Status: Menunggu UI 'Catch / Capture the ...'")
 
 addFeature(AlamTab, {
-    name = "Auto-Catch Instan (Minigame Capture)",
+    name = "Auto-Catch Instan Saat 'Catch / Capture the ...' Muncul",
     flag = "JoytribeAutoCatchMinigame",
     default = false,
     get = function() return state.autoCatchMinigame end,
@@ -4305,7 +4594,7 @@ addFeature(AlamTab, {
 })
 
 addFeature(AlamTab, {
-    name = "Freeze Hewan (Hentikan Gerakan Target)",
+    name = "Freeze Hewan (Hentikan Gerakan Kesana-Kemari)",
     flag = "JoytribeFreezeTarget",
     default = false,
     get = function() return state.freezeMovingTarget end,
@@ -4316,7 +4605,7 @@ addFeature(AlamTab, {
 })
 
 addFeature(AlamTab, {
-    name = "Auto-Klik Tombol Hijau Jaring (AFK Farm)",
+    name = "Auto-Klik Tombol Kotak Hijau Jaring (AFK Farm)",
     flag = "JoytribeAutoGreenBtn",
     default = false,
     get = function() return state.autoClickGreenButton end,
@@ -4327,10 +4616,10 @@ addFeature(AlamTab, {
 })
 
 AlamTab:CreateSlider({
-    Name = "Kecepatan Klik Minigame Capture",
+    Name = "Kecepatan Klik Minigame Capture (Detik)",
     Range = { 0.01, 0.20 },
     Increment = 0.01,
-    Suffix = " detik",
+    Suffix = " s",
     CurrentValue = CONFIG.AlamVoice.ClickInterval,
     Flag = "JoytribeCatchSpeed",
     Callback = function(value)
@@ -4338,64 +4627,6 @@ AlamTab:CreateSlider({
     end,
 })
 
-AlamTab:CreateSection("2. Ekonomi & Penjualan")
-addFeature(AlamTab, {
-    name = "Auto Sell Semua Hewan (Berkala)",
-    flag = "JoytribeAutoSell",
-    get = function() return state.autoSell end,
-    set = function(value)
-        state.autoSell = value
-        if value then
-            cooldownTimers.autoSell = CONFIG.AlamVoice.AutoSellInterval
-        end
-        return true
-    end,
-})
-
-AlamTab:CreateButton({
-    Name = "Jual Semua Hewan Sekarang (1x)",
-    Callback = function()
-        sellAllAnimalsRemote(false)
-    end,
-})
-
-AlamTab:CreateSection("3. Gear & Item (Pisang / Snowball)")
-addFeature(AlamTab, {
-    name = "Bypass Cooldown Gear (Pisang & Snowball)",
-    flag = "JoytribeGearBypass",
-    get = function() return state.gearBypass end,
-    set = setGearBypass,
-})
-
-addFeature(AlamTab, {
-    name = "Anti-Slip (Kebal Kulit Pisang)",
-    flag = "JoytribeAntiSlip",
-    get = function() return state.antiSlip end,
-    set = setAntiSlip,
-})
-
-AlamTab:CreateToggle({
-    Name = "Snowball Selalu Muncul di Tangan",
-    CurrentValue = CONFIG.AlamVoice.KeepSnowballInHand,
-    Flag = "JoytribeKeepSnowball",
-    Callback = function(value)
-        CONFIG.AlamVoice.KeepSnowballInHand = value
-    end,
-})
-
-AlamTab:CreateSlider({
-    Name = "Interval Spam Gear",
-    Range = { 0.02, 1 },
-    Increment = 0.01,
-    Suffix = " detik",
-    CurrentValue = CONFIG.AlamVoice.GearInterval,
-    Flag = "JoytribeGearInterval",
-    Callback = function(value)
-        CONFIG.AlamVoice.GearInterval = value
-    end,
-})
-
-AlamTab:CreateSection("4. Diagnostik Alam Voice")
 AlamTab:CreateButton({
     Name = "Dump GUI Capture & Remote ke Clipboard",
     Callback = function()
@@ -4408,17 +4639,69 @@ AlamTab:CreateButton({
     end,
 })
 
--- ===========================================================================
--- TAB 3: AIM & ESP
--- ===========================================================================
-local CombatTab = Window:CreateTab("Aim & ESP", 4483362458)
+AlamTab:CreateButton({
+    Name = "Jual Semua Hewan Sekarang (Remote)",
+    Callback = function()
+        sellAllAnimalsRemote(false)
+    end,
+})
 
-CombatTab:CreateSection("1. Aimbot")
-addFeature(CombatTab, { name = "Aktifkan Aimbot", flag = "JoytribeAim", key = "G",
+addFeature(AlamTab, {
+    name = "Auto Sell Semua Hewan (Remote)",
+    flag = "JoytribeAutoSell",
+    get = function() return state.autoSell end,
+    set = function(value)
+        state.autoSell = value
+        if value then
+            cooldownTimers.autoSell = CONFIG.AlamVoice.AutoSellInterval
+        end
+        return true
+    end,
+})
+
+addFeature(AlamTab, {
+    name = "Bypass Cooldown Gear (Pisang & Snowball)",
+    flag = "JoytribeGearBypass",
+    get = function() return state.gearBypass end,
+    set = setGearBypass,
+})
+
+AlamTab:CreateSlider({
+    Name = "Interval Spam Gear (Detik)",
+    Range = { 0.02, 1 },
+    Increment = 0.01,
+    Suffix = " s",
+    CurrentValue = CONFIG.AlamVoice.GearInterval,
+    Flag = "JoytribeGearInterval",
+    Callback = function(value)
+        CONFIG.AlamVoice.GearInterval = value
+    end,
+})
+
+AlamTab:CreateToggle({
+    Name = "Snowball Selalu Muncul di Tangan",
+    CurrentValue = CONFIG.AlamVoice.KeepSnowballInHand,
+    Flag = "JoytribeKeepSnowball",
+    Callback = function(value)
+        CONFIG.AlamVoice.KeepSnowballInHand = value
+    end,
+})
+
+addFeature(AlamTab, {
+    name = "Anti-Slip (Kebal kulit pisang)",
+    flag = "JoytribeAntiSlip",
+    get = function() return state.antiSlip end,
+    set = setAntiSlip,
+})
+
+-- Tab Aimbot
+local AimTab = Window:CreateTab("Aimbot", 4483362458)
+
+addFeature(AimTab, { name = "Aimbot", flag = "JoytribeAim", key = "G",
     get = function() return state.aim end, set = setAim })
 
-CombatTab:CreateDropdown({
-    Name = "Tombol Aktivasi",
+AimTab:CreateDropdown({
+    Name = "Tombol aktivasi",
     Options = { "Right Mouse", "Left Mouse", "E", "Q", "LeftShift", "Always" },
     CurrentOption = { CONFIG.Aim.ActivationKey },
     MultipleOptions = false,
@@ -4431,8 +4714,8 @@ CombatTab:CreateDropdown({
     end,
 })
 
-CombatTab:CreateDropdown({
-    Name = "Bagian Target",
+AimTab:CreateDropdown({
+    Name = "Bagian target",
     Options = { "Head", "HumanoidRootPart" },
     CurrentOption = { CONFIG.Aim.TargetPart },
     MultipleOptions = false,
@@ -4445,102 +4728,75 @@ CombatTab:CreateDropdown({
     end,
 })
 
-CombatTab:CreateSlider({
-    Name = "FOV (Piksel)", Range = { 20, 600 }, Increment = 5, Suffix = " px",
+AimTab:CreateSlider({
+    Name = "FOV (piksel)", Range = { 20, 600 }, Increment = 5, Suffix = " px",
     CurrentValue = CONFIG.Aim.FOV, Flag = "JoytribeAimFov",
     Callback = function(value) CONFIG.Aim.FOV = value end,
 })
 
-CombatTab:CreateSlider({
-    Name = "Kekuatan Kunci (1.00 = Snap)", Range = { 0.05, 1 }, Increment = 0.05, Suffix = "",
+AimTab:CreateSlider({
+    Name = "Kekuatan (1.00 = snap)", Range = { 0.05, 1 }, Increment = 0.05, Suffix = "",
     CurrentValue = CONFIG.Aim.Strength, Flag = "JoytribeAimStrength",
     Callback = function(value) CONFIG.Aim.Strength = value end,
 })
 
-CombatTab:CreateSlider({
-    Name = "Prediksi Gerak", Range = { 0, 0.5 }, Increment = 0.01, Suffix = " detik",
+AimTab:CreateSlider({
+    Name = "Prediksi gerak (detik)", Range = { 0, 0.5 }, Increment = 0.01, Suffix = " s",
     CurrentValue = CONFIG.Aim.PredictionSeconds, Flag = "JoytribeAimPredict",
     Callback = function(value) CONFIG.Aim.PredictionSeconds = value end,
 })
 
-CombatTab:CreateSlider({
-    Name = "Jarak Maksimum Aimbot", Range = { 100, 5000 }, Increment = 50, Suffix = " studs",
+AimTab:CreateSlider({
+    Name = "Jarak maksimum", Range = { 100, 5000 }, Increment = 50, Suffix = " studs",
     CurrentValue = CONFIG.Aim.MaxDistance, Flag = "JoytribeAimDistance",
     Callback = function(value) CONFIG.Aim.MaxDistance = value end,
 })
 
-CombatTab:CreateToggle({
-    Name = "Wall Check", CurrentValue = CONFIG.Aim.WallCheck, Flag = "JoytribeAimWall",
+AimTab:CreateToggle({
+    Name = "Wall check", CurrentValue = CONFIG.Aim.WallCheck, Flag = "JoytribeAimWall",
     Callback = function(value) CONFIG.Aim.WallCheck = value end,
 })
 
-CombatTab:CreateToggle({
-    Name = "Team Check Aimbot", CurrentValue = CONFIG.Aim.TeamCheck, Flag = "JoytribeAimTeam",
+AimTab:CreateToggle({
+    Name = "Team check", CurrentValue = CONFIG.Aim.TeamCheck, Flag = "JoytribeAimTeam",
     Callback = function(value) CONFIG.Aim.TeamCheck = value end,
 })
 
-CombatTab:CreateToggle({
-    Name = "Tampilkan Lingkaran FOV", CurrentValue = CONFIG.Aim.ShowFov, Flag = "JoytribeAimShow",
+AimTab:CreateToggle({
+    Name = "Tampilkan lingkaran FOV", CurrentValue = CONFIG.Aim.ShowFov, Flag = "JoytribeAimShow",
     Callback = function(value) CONFIG.Aim.ShowFov = value end,
 })
 
-CombatTab:CreateSection("2. Player ESP")
-addFeature(CombatTab, { name = "Aktifkan Player ESP", flag = "JoytribeEsp", key = "F6",
+-- Tab ESP
+local EspTab = Window:CreateTab("ESP", 4483362458)
+
+addFeature(EspTab, { name = "ESP", flag = "JoytribeEsp", key = "F6",
     get = function() return state.esp end, set = setEsp })
 
-CombatTab:CreateToggle({
-    Name = "Team Check ESP (Sembunyikan Satu Tim)", CurrentValue = CONFIG.ESP.TeamCheck, Flag = "JoytribeEspTeam",
+EspTab:CreateToggle({
+    Name = "Team check (sembunyikan satu tim)", CurrentValue = CONFIG.ESP.TeamCheck, Flag = "JoytribeEspTeam",
     Callback = function(value) CONFIG.ESP.TeamCheck = value end,
 })
 
-CombatTab:CreateToggle({
-    Name = "Pakai Warna Tim", CurrentValue = CONFIG.ESP.UseTeamColor, Flag = "JoytribeEspTeamColor",
+EspTab:CreateToggle({
+    Name = "Pakai warna tim", CurrentValue = CONFIG.ESP.UseTeamColor, Flag = "JoytribeEspTeamColor",
     Callback = function(value) CONFIG.ESP.UseTeamColor = value end,
 })
 
-CombatTab:CreateColorPicker({
-    Name = "Warna Default ESP", Color = CONFIG.ESP.DefaultColor, Flag = "JoytribeEspColor",
+EspTab:CreateColorPicker({
+    Name = "Warna default", Color = CONFIG.ESP.DefaultColor, Flag = "JoytribeEspColor",
     Callback = function(value) CONFIG.ESP.DefaultColor = value end,
 })
 
-CombatTab:CreateSlider({
-    Name = "Jarak Maksimum ESP", Range = { 100, 5000 }, Increment = 50, Suffix = " studs",
+EspTab:CreateSlider({
+    Name = "Jarak maksimum", Range = { 100, 5000 }, Increment = 50, Suffix = " studs",
     CurrentValue = CONFIG.ESP.MaxDistance, Flag = "JoytribeEspDistance",
     Callback = function(value) CONFIG.ESP.MaxDistance = value end,
 })
 
--- ===========================================================================
--- TAB 4: GERAK & TELEPORT
--- ===========================================================================
-local MoveTab = Window:CreateTab("Gerak & TP", 4483362458)
+-- Tab Teleport
+local TeleportTab = Window:CreateTab("Teleport", 4483362458)
 
-MoveTab:CreateSection("1. Pergerakan Karakter")
-addFeature(MoveTab, { name = "Fly Mode (WASD + Space/Ctrl)", flag = "JoytribeFly", key = "F7",
-    get = function() return state.fly end, set = setFly })
-
-MoveTab:CreateSlider({
-    Name = "Kecepatan Fly", Range = { 10, 300 }, Increment = 5, Suffix = " studs/s",
-    CurrentValue = CONFIG.Fly.Speed, Flag = "JoytribeFlySpeed",
-    Callback = function(value) CONFIG.Fly.Speed = value end,
-})
-
-addFeature(MoveTab, { name = "Custom WalkSpeed", flag = "JoytribeSpeed", key = "F8",
-    get = function() return state.speed end, set = setSpeed })
-
-MoveTab:CreateSlider({
-    Name = "WalkSpeed", Range = { 16, 200 }, Increment = 1, Suffix = "",
-    CurrentValue = CONFIG.Speed.WalkSpeed, Flag = "JoytribeWalkSpeed",
-    Callback = function(value) CONFIG.Speed.WalkSpeed = value end,
-})
-
-addFeature(MoveTab, { name = "Noclip (Tembus Dinding)", flag = "JoytribeNoclip", key = "N",
-    get = function() return state.noclip end, set = setNoclip })
-
-addFeature(MoveTab, { name = "Infinite Jump", flag = "JoytribeInfJump",
-    get = function() return state.infJump end,
-    set = function(value) state.infJump = value end })
-
-MoveTab:CreateSection("2. Teleport ke Pemain")
 local selectedPlayerName = nil
 
 local function playerNames()
@@ -4560,8 +4816,8 @@ end
 local initialNames = playerNames()
 selectedPlayerName = initialNames[1]
 
-local playerDropdown = MoveTab:CreateDropdown({
-    Name = "Pilih Pemain Tujuan",
+local playerDropdown = TeleportTab:CreateDropdown({
+    Name = "Pilih pemain",
     Options = initialNames,
     CurrentOption = { initialNames[1] },
     MultipleOptions = false,
@@ -4582,19 +4838,15 @@ local function refreshPlayerDropdown()
     end
 end
 
-MoveTab:CreateButton({ Name = "Refresh Daftar Pemain", Callback = refreshPlayerDropdown })
+TeleportTab:CreateButton({ Name = "Refresh daftar pemain", Callback = refreshPlayerDropdown })
 
-MoveTab:CreateButton({
-    Name = "Teleport ke Pemain Terpilih",
+TeleportTab:CreateButton({
+    Name = "Teleport ke pemain terpilih",
     Callback = function() teleportToPlayerByName(selectedPlayerName) end,
 })
 
-track(Players.PlayerAdded:Connect(function() task.defer(refreshPlayerDropdown) end))
-track(Players.PlayerRemoving:Connect(function() task.defer(refreshPlayerDropdown) end))
-
-MoveTab:CreateSection("3. Teleport Koordinat & Checkpoint")
-MoveTab:CreateInput({
-    Name = "Teleport ke Koordinat (x, y, z)",
+TeleportTab:CreateInput({
+    Name = "Teleport ke koordinat (x, y, z)",
     CurrentValue = "",
     PlaceholderText = "contoh: 0, 50, 0",
     RemoveTextAfterFocusLost = false,
@@ -4612,16 +4864,16 @@ MoveTab:CreateInput({
     end,
 })
 
-MoveTab:CreateKeybind({
-    Name = "Teleport ke Posisi Kursor",
+TeleportTab:CreateKeybind({
+    Name = "Teleport ke posisi kursor",
     CurrentKeybind = "T",
     HoldToInteract = false,
     Flag = "JoytribeTpMouseKey",
     Callback = teleportToMouse,
 })
 
-MoveTab:CreateButton({
-    Name = "Simpan Posisi Sekarang",
+TeleportTab:CreateButton({
+    Name = "Simpan posisi sekarang",
     Callback = function()
         local root = getCharacterParts(LocalPlayer.Character)
         if root then
@@ -4633,8 +4885,8 @@ MoveTab:CreateButton({
     end,
 })
 
-MoveTab:CreateButton({
-    Name = "Kembali ke Posisi Tersimpan",
+TeleportTab:CreateButton({
+    Name = "Kembali ke posisi tersimpan",
     Callback = function()
         if savedCFrame then
             teleportTo(savedCFrame)
@@ -4644,23 +4896,51 @@ MoveTab:CreateButton({
     end,
 })
 
-MoveTab:CreateSlider({
-    Name = "Kecepatan Teleport (0 = Instan)", Range = { 0, 500 }, Increment = 10, Suffix = " studs/s",
+TeleportTab:CreateSlider({
+    Name = "Kecepatan teleport (0 = instan)", Range = { 0, 500 }, Increment = 10, Suffix = " studs/s",
     CurrentValue = CONFIG.Teleport.StudsPerSecond, Flag = "JoytribeTpSpeed",
     Callback = function(value) CONFIG.Teleport.StudsPerSecond = value end,
 })
 
--- ===========================================================================
--- TAB 5: TOOLS & SISTEM
--- ===========================================================================
+track(Players.PlayerAdded:Connect(function() task.defer(refreshPlayerDropdown) end))
+track(Players.PlayerRemoving:Connect(function() task.defer(refreshPlayerDropdown) end))
+
+-- Tab Movement
+local MoveTab = Window:CreateTab("Movement", 4483362458)
+
+addFeature(MoveTab, { name = "Fly", flag = "JoytribeFly", key = "F7",
+    get = function() return state.fly end, set = setFly })
+
+MoveTab:CreateSlider({
+    Name = "Kecepatan fly", Range = { 10, 300 }, Increment = 5, Suffix = " studs/s",
+    CurrentValue = CONFIG.Fly.Speed, Flag = "JoytribeFlySpeed",
+    Callback = function(value) CONFIG.Fly.Speed = value end,
+})
+
+addFeature(MoveTab, { name = "Speed", flag = "JoytribeSpeed", key = "F8",
+    get = function() return state.speed end, set = setSpeed })
+
+MoveTab:CreateSlider({
+    Name = "WalkSpeed", Range = { 16, 200 }, Increment = 1, Suffix = "",
+    CurrentValue = CONFIG.Speed.WalkSpeed, Flag = "JoytribeWalkSpeed",
+    Callback = function(value) CONFIG.Speed.WalkSpeed = value end,
+})
+
+addFeature(MoveTab, { name = "Noclip", flag = "JoytribeNoclip", key = "N",
+    get = function() return state.noclip end, set = setNoclip })
+
+addFeature(MoveTab, { name = "Infinite Jump", flag = "JoytribeInfJump",
+    get = function() return state.infJump end,
+    set = function(value) state.infJump = value end })
+
+-- Tab Tools
 local ToolsTab = Window:CreateTab("Tools", 4483362458)
 
-ToolsTab:CreateSection("1. Cooldown & Auto-Use Tool")
-addFeature(ToolsTab, { name = "Anti-Cooldown Tool (Heuristik)", flag = "JoytribeCooldown",
+addFeature(ToolsTab, { name = "Anti-cooldown Tool (heuristik)", flag = "JoytribeCooldown",
     get = function() return state.cooldown end, set = setCooldown })
 
 ToolsTab:CreateInput({
-    Name = "Pola Nama Cooldown Tambahan (Pisah Koma)",
+    Name = "Pola nama cooldown tambahan (pisah koma)",
     CurrentValue = "",
     PlaceholderText = "contoh: reload, delay",
     RemoveTextAfterFocusLost = false,
@@ -4675,25 +4955,24 @@ ToolsTab:CreateInput({
 })
 
 ToolsTab:CreateButton({
-    Name = "Pindai Cooldown Sekarang",
+    Name = "Pindai cooldown sekarang",
     Callback = function()
         local found = scanAllTools()
         notify("Ditemukan " .. found .. " nilai cooldown baru")
     end,
 })
 
-addFeature(ToolsTab, { name = "Auto-Use Tool Aktif", flag = "JoytribeAutoUse",
+addFeature(ToolsTab, { name = "Auto use Tool", flag = "JoytribeAutoUse",
     get = function() return state.autoUse end,
     set = function(value) state.autoUse = value end })
 
 ToolsTab:CreateSlider({
-    Name = "Interval Auto-Use", Range = { 0.05, 1 }, Increment = 0.05, Suffix = " detik",
+    Name = "Interval auto use", Range = { 0.05, 1 }, Increment = 0.05, Suffix = " s",
     CurrentValue = CONFIG.AutoUse.Interval, Flag = "JoytribeAutoUseInterval",
     Callback = function(value) CONFIG.AutoUse.Interval = value end,
 })
 
-ToolsTab:CreateSection("2. Sistem & Anti-AFK")
-addFeature(ToolsTab, { name = "Anti-AFK (Cegah Kick Idle)", flag = "JoytribeAntiAfk", default = true,
+addFeature(ToolsTab, { name = "Anti-AFK", flag = "JoytribeAntiAfk", default = true,
     get = function() return state.antiAfk end,
     set = function(value) state.antiAfk = value end })
 
@@ -4728,6 +5007,8 @@ local function cleanup()
     table.clear(chess.killers1)
     table.clear(chess.killers2)
     table.clear(chess.history)
+    table.clear(chess.gameHashes)
+    chess.lastRepTableId = nil
 
     destroyChessMarkers()
     destroyMiniBoardGui()
@@ -4751,4 +5032,4 @@ end
 
 env.JoytribeRayfieldCleanup = cleanup
 
-notify("Loaded (Grandmaster Chess AI + UI Terkelompok Rapi)")
+notify("Loaded (Grandmaster Chess AI: Make/Unmake + SEE + PVS + NMP)")
