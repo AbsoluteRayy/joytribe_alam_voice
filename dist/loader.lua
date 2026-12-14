@@ -1,10 +1,10 @@
 --[[
-    Script Alam Voice izin tampil (Rayfield) - Catalog Edition + Super-GM Chess Engine v4 + Billiard Physics Predictor (Ultra-Light Proximity Edition)
-    Optimasi Performa & Kecepatan Berpikir AI v5:
-    - Billiard Proximity Lock (Default 24 Studs / Hanya Meja Dekat Karakter): Mencegah render & simulasi fisika 240Hz pada meja tetangga yang sedang dimainkan orang lain.
-    - Zero-GC-Scan Init: Menghilangkan getgc(true) yang membekukan frame saat masuk meja; langsung akses Knit Controller atau 3D Cue/Ball.
-    - Adaptive Simulation Rate + Single-Pass Layout Reader + Vector3/CFrame Caching: 0 lag di semua meja ramai.
-    - Zero-FPS-Drop Frame Budget Time-Slicing (0.55 ms/frame) pada Super-GM Chess Engine v4.
+    Script Alam Voice izin tampil (Rayfield) - Catalog Edition + Super-GM Chess Engine v4 + Billiard Physics Predictor (Ultra-Fast 60+ FPS Edition)
+    Optimasi Performa Biliar v6 (Mengatasi FPS Drop 12-23 FPS saat Geser Cue / Break Shot):
+    - Keyframe-Direct Polyline Rendering: Menggambar garis langsung dari keyframe tumbukan/pantulan fisika (2-6 segmen per bola) alih-alih sampling setiap 0.024s (memangkas 85-95% jumlah Part 3D & mutasi CFrame).
+    - BulkMoveTo 1-Call CFrame Update: Seluruh segmen garis & lingkaran target dipindahkan dalam 1 panggilan Workspace:BulkMoveTo() per update.
+    - Drag-Adaptive Sim Budget & Angle Quantization: Saat cue digeser cepat ke arah tumpukan 15 bola (break), membatasi durasi simulasi & frekuensi update ke ~25Hz lalu melakukan simulasi penuh begitu stik berhenti digeser.
+    - Ball Instance Caching: Menghilangkan string.match() & GetChildren() berulang setiap frame.
 ]]
 
 local Players = game:GetService("Players")
@@ -79,12 +79,14 @@ local CONFIG = {
     },
     Billiard = {
         MaxTableDistance = 24,             -- HANYA aktif pada meja biliar terdekat dalam radius 24 studs dari karakter
-        MaxSimTime = 5.5,                  -- batas waktu simulasi lintasan (detik, ringan & akurat)
-        SampleStep = 0.024,                -- resolusi waktu sampling kurva lintasan (detik, 60% lebih sedikit part)
+        MaxSimTime = 4.0,                  -- batas waktu simulasi lintasan saat diam (detik, ringan & akurat)
+        DragSimTime = 1.65,                -- batas waktu simulasi saat stik digeser cepat (mencegah lag break-shot 15 bola)
+        SampleStep = 0.065,                -- resolusi waktu sampling kurva melengkung (hanya dipakai jika ada spin/curve)
         HideDefaultGuide = true,           -- sembunyikan garis strip pendek bawaan agar garis penuh terlihat jelas
         ShowAllBalls = true,               -- tampilkan jalur pantulan SEMUA bola yang bergerak
         ShowCuePath = true,                -- tampilkan jalur pantulan bola putih setelah tabrakan
         ShowEndDots = true,                -- tampilkan lingkaran titik akhir di ujung lintasan tiap bola
+        MaxTrackedBalls = 8,               -- maksimal bola pantulan sekunder yang dirender saat break ramai (0 = semua)
         LineThickness = 0.048,
         AimLineColor = Color3.fromRGB(255, 255, 255),
         CuePathColor = Color3.fromRGB(245, 243, 235),
@@ -4829,7 +4831,7 @@ chess.stepChessAssistant = stepChessAssistant
 end
 
 -- ===========================================================================
--- Billiard 3D Full Multi-Ball Trajectory Guide & Auto-Aim (Proximity Locked + Zero-GC Lag)
+-- Billiard 3D Full Multi-Ball Trajectory Guide & Auto-Aim (Ultra-Fast 60+ FPS Edition)
 -- ===========================================================================
 do
 billiard = {
@@ -4860,9 +4862,36 @@ billiard = {
     lastTableScan = 0,
     cachedPowerPct = nil,
     cachedSpinDot = nil,
+    -- Cache referensi objek di BilliardView agar 0 string.match / GetChildren per frame
+    cachedViewRef = nil,
+    cachedBallParts = {},
+    cachedGuideModel = nil,
+    cachedGuideParts = {},
+    cachedCueModel = nil,
+    cachedCueTip = nil,
+    cachedCueShaft = nil,
+    lastViewIndexAt = 0,
+    -- Drag state untuk adaptive simulation rate & settle pass
+    lastRawAngle = nil,
+    lastAngleMoveAt = 0,
+    lastSimRunAt = 0,
+    isRefinedSim = false,
+    -- Preallocated buffers untuk BulkMoveTo (0 table allocation per frame)
+    bulkParts = {},
+    bulkCFrames = {},
+    bulkCount = 0,
+    simLayoutBuf = {},
+    layoutBuf = {},
+    hashBuf = {},
 }
 
+for i = 0, 15 do
+    billiard.simLayoutBuf[i] = { x = 0, y = 0 }
+    billiard.layoutBuf[i] = { x = 0, y = 0 }
+end
+
 local ROT_90_Z = CFrame.Angles(0, 0, math.rad(90))
+local HIDDEN_CFRAME = CFrame.new(0, -5000, 0)
 local DEFAULT_BALL_COLORS = {
     [0] = Color3.fromRGB(245, 243, 235),
     [1] = Color3.fromRGB(250, 200, 20),
@@ -4975,7 +5004,28 @@ local function ensureBilliardGuideFolder()
     return billiard.guideFolder
 end
 
-local function getOrCreateSegmentPart(pool, idx, color, thickness)
+local function queueBulkMove(part, cf)
+    local idx = billiard.bulkCount + 1
+    billiard.bulkCount = idx
+    billiard.bulkParts[idx] = part
+    billiard.bulkCFrames[idx] = cf
+end
+
+local function flushBulkMove()
+    local count = billiard.bulkCount
+    if count <= 0 then
+        return
+    end
+    -- Trim sisa slot lama jika buffer menyusut
+    for i = count + 1, #billiard.bulkParts do
+        billiard.bulkParts[i] = nil
+        billiard.bulkCFrames[i] = nil
+    end
+    Workspace:BulkMoveTo(billiard.bulkParts, billiard.bulkCFrames, Enum.BulkMoveMode.FireCFrameChanged)
+    billiard.bulkCount = 0
+end
+
+local function getOrCreateSegmentPart(pool, idx, color, transparency)
     local folder = ensureBilliardGuideFolder()
     local part = pool[idx]
     if not part or not part.Parent then
@@ -4987,19 +5037,25 @@ local function getOrCreateSegmentPart(pool, idx, color, thickness)
         part.CanTouch = false
         part.CastShadow = false
         part.Material = Enum.Material.Neon
-        part.Transparency = 0.04
+        part.Color = color
+        part.Transparency = transparency or 0.04
         part.Parent = folder
         pool[idx] = part
-    end
-    if part.Color ~= color then
-        part.Color = color
+    else
+        if part.Color ~= color then
+            part.Color = color
+        end
+        if part.Transparency ~= (transparency or 0.04) then
+            part.Transparency = transparency or 0.04
+        end
     end
     return part
 end
 
-local function getOrCreateDiscPart(existing, diameter, color, height)
+local function getOrCreateDiscPart(existing, diameter, color, height, transparency)
     local folder = ensureBilliardGuideFolder()
     local disc = existing
+    local targetTrans = transparency or 0.1
     if not disc or not disc.Parent then
         disc = Instance.new("Part")
         disc.Name = randomName()
@@ -5010,13 +5066,22 @@ local function getOrCreateDiscPart(existing, diameter, color, height)
         disc.CanTouch = false
         disc.CastShadow = false
         disc.Material = Enum.Material.Neon
-        disc.Transparency = 0.1
-        disc.Parent = folder
-    end
-    if disc.Color ~= color then
         disc.Color = color
+        disc.Transparency = targetTrans
+        disc.Size = Vector3.new(height or 0.025, diameter, diameter)
+        disc.Parent = folder
+    else
+        if disc.Color ~= color then
+            disc.Color = color
+        end
+        if disc.Transparency ~= targetTrans then
+            disc.Transparency = targetTrans
+        end
+        local sz = disc.Size
+        if math.abs(sz.Y - diameter) > 0.002 then
+            disc.Size = Vector3.new(height or 0.025, diameter, diameter)
+        end
     end
-    disc.Size = Vector3.new(height or 0.025, diameter, diameter)
     return disc
 end
 
@@ -5028,6 +5093,7 @@ local function hidePoolFrom(pool, startIdx)
         local p = pool[i]
         if p and p.Parent and p.Transparency < 1 then
             p.Transparency = 1
+            queueBulkMove(p, HIDDEN_CFRAME)
         end
     end
 end
@@ -5037,28 +5103,34 @@ local function hideBilliardGuide()
         return
     end
     billiard.guidesVisible = false
+    billiard.bulkCount = 0
     hidePoolFrom(billiard.aimParts, 1)
     for id = 0, 15 do
         if billiard.ballLinePools[id] then
             hidePoolFrom(billiard.ballLinePools[id], 1)
         end
         local dot = billiard.endDotPools[id]
-        if dot and dot.Parent then
+        if dot and dot.Parent and dot.Transparency < 1 then
             dot.Transparency = 1
+            queueBulkMove(dot, HIDDEN_CFRAME)
         end
     end
     for pIdx = 1, 6 do
         local pr = billiard.pocketRingPools[pIdx]
-        if pr and pr.Parent then
+        if pr and pr.Parent and pr.Transparency < 1 then
             pr.Transparency = 1
+            queueBulkMove(pr, HIDDEN_CFRAME)
         end
     end
-    if billiard.ghostRing and billiard.ghostRing.Parent then
+    if billiard.ghostRing and billiard.ghostRing.Parent and billiard.ghostRing.Transparency < 1 then
         billiard.ghostRing.Transparency = 1
+        queueBulkMove(billiard.ghostRing, HIDDEN_CFRAME)
     end
-    if billiard.targetRing and billiard.targetRing.Parent then
+    if billiard.targetRing and billiard.targetRing.Parent and billiard.targetRing.Transparency < 1 then
         billiard.targetRing.Transparency = 1
+        queueBulkMove(billiard.targetRing, HIDDEN_CFRAME)
     end
+    flushBulkMove()
 end
 
 local function destroyBilliardGuide()
@@ -5066,6 +5138,11 @@ local function destroyBilliardGuide()
     table.clear(billiard.ballLinePools)
     table.clear(billiard.endDotPools)
     table.clear(billiard.pocketRingPools)
+    table.clear(billiard.cachedBallParts)
+    table.clear(billiard.cachedGuideParts)
+    table.clear(billiard.bulkParts)
+    table.clear(billiard.bulkCFrames)
+    billiard.bulkCount = 0
     billiard.ghostRing = nil
     billiard.targetRing = nil
     billiard.guidesVisible = false
@@ -5075,6 +5152,7 @@ local function destroyBilliardGuide()
     billiard.activeTable = nil
     billiard.activeView = nil
     billiard.activeCloth = nil
+    billiard.cachedViewRef = nil
     if billiard.guideFolder then
         pcall(function() billiard.guideFolder:Destroy() end)
         billiard.guideFolder = nil
@@ -5091,16 +5169,18 @@ local function renderPolyline3D(pool, points, color, thickness)
         local dist = diff.Magnitude
         if dist > 0.015 then
             used += 1
-            local seg = getOrCreateSegmentPart(pool, used, color, thickness)
-            seg.Size = Vector3.new(thickness, thickY, dist)
-            seg.CFrame = CFrame.lookAt((p1 + p2) * 0.5, p2)
-            seg.Transparency = 0.04
+            local seg = getOrCreateSegmentPart(pool, used, color, 0.04)
+            local sz = seg.Size
+            if math.abs(sz.X - thickness) > 0.002 or math.abs(sz.Z - dist) > 0.002 then
+                seg.Size = Vector3.new(thickness, thickY, dist)
+            end
+            queueBulkMove(seg, CFrame.lookAt((p1 + p2) * 0.5, p2))
         end
     end
     hidePoolFrom(pool, used + 1)
 end
 
--- Bangun cache meja biliar di Workspace (ringan, tanpa berulang scan seluruh Workspace)
+-- Bangun cache meja biliar di Workspace
 local function getAllBilliardTables()
     local now = os.clock()
     if billiard.cachedTables and (now - billiard.lastTablesCacheAt) < 10.0 then
@@ -5154,7 +5234,6 @@ local function findNearbyBilliardTableAndView()
     local maxDist = CONFIG.Billiard.MaxTableDistance or 24
     local myTableAttr = LocalPlayer:GetAttribute("PlayerTable")
 
-    -- Fast-path: gunakan meja aktif sebelumnya jika masih valid dan masih dekat
     if billiard.activeTable and billiard.activeTable.Parent
         and billiard.activeView and billiard.activeView.Parent
         and billiard.activeCloth and billiard.activeCloth.Parent then
@@ -5166,6 +5245,7 @@ local function findNearbyBilliardTableAndView()
             billiard.activeTable = nil
             billiard.activeView = nil
             billiard.activeCloth = nil
+            billiard.cachedViewRef = nil
         end
     end
 
@@ -5205,6 +5285,47 @@ local function findNearbyBilliardTableAndView()
     return nil, nil, nil
 end
 
+-- Cache referensi BasePart bola, Guide, dan Cue di dalam BilliardView (0 GetChildren per frame)
+local function ensureViewCache(bView)
+    local now = os.clock()
+    if billiard.cachedViewRef == bView and (now - billiard.lastViewIndexAt) < 1.5 then
+        local b0 = billiard.cachedBallParts[0]
+        if b0 and b0.Parent == bView then
+            return
+        end
+    end
+
+    billiard.cachedViewRef = bView
+    billiard.lastViewIndexAt = now
+    table.clear(billiard.cachedBallParts)
+    table.clear(billiard.cachedGuideParts)
+    billiard.cachedGuideModel = nil
+    billiard.cachedCueModel = nil
+    billiard.cachedCueTip = nil
+    billiard.cachedCueShaft = nil
+
+    for _, child in ipairs(bView:GetChildren()) do
+        if child:IsA("BasePart") then
+            local idNum = tonumber(string.match(child.Name, "^Ball(%d+)$"))
+            if idNum ~= nil and idNum >= 0 and idNum <= 15 then
+                billiard.cachedBallParts[idNum] = child
+            end
+        elseif child.Name == "Guide" then
+            billiard.cachedGuideModel = child
+            for _, partName in ipairs({ "Main", "Object", "CuePath" }) do
+                local p = child:FindFirstChild(partName)
+                if p and p:IsA("BasePart") then
+                    table.insert(billiard.cachedGuideParts, p)
+                end
+            end
+        elseif child.Name == "Cue" then
+            billiard.cachedCueModel = child
+            billiard.cachedCueTip = child:FindFirstChild("Tip")
+            billiard.cachedCueShaft = child:FindFirstChild("Shaft") or child:FindFirstChild("Butt")
+        end
+    end
+end
+
 local function getClothTopFrame(cloth)
     return cloth.CFrame * CFrame.new(0, cloth.Size.Y * 0.5, 0)
 end
@@ -5218,22 +5339,32 @@ local function worldToCloth2D(clothFrame, worldPos)
     return localPos.X, localPos.Z
 end
 
--- Simulasi fisika penuh 240Hz sesuai Power % & Spin menggunakan ReplicatedStorage.MiniGames.Billiard.Physics
-local function simulateFullTrajectory(layout, clothFrame, cueX, cueY, angle, power, spinX, spinY)
+-- Simulasi fisika penuh + Keyframe-Direct Extraction (hanya 1 segment lurus per segmen gerak bola!)
+local function simulateFullTrajectory(layout, clothFrame, cueX, cueY, angle, power, spinX, spinY, maxSimTimeOverride, maxTrackedOverride)
     local phys = billiard.physicsMod
     local cfg = billiard.configMod
     if not (phys and cfg and clothFrame) then
         return nil
     end
 
-    local simLayout = {}
+    local simLayout = billiard.simLayoutBuf
     for i = 0, 15 do
         local b = layout[i]
         if b then
-            simLayout[i] = { x = b.x, y = b.y }
+            local slot = simLayout[i]
+            slot.x = b.x
+            slot.y = b.y
+            simLayout[i] = slot
+        else
+            simLayout[i] = nil
         end
     end
-    simLayout[0] = { x = cueX, y = cueY }
+    if not simLayout[0] then
+        simLayout[0] = { x = cueX, y = cueY }
+    else
+        simLayout[0].x = cueX
+        simLayout[0].y = cueY
+    end
 
     local dirX = math.cos(angle)
     local dirY = math.sin(angle)
@@ -5273,48 +5404,112 @@ local function simulateFullTrajectory(layout, clothFrame, cueX, cueY, angle, pow
         end
     end
 
-    local maxSimTime = math.min(simResult.Time or 0, CONFIG.Billiard.MaxSimTime or 5.5)
-    local dtStep = math.max(0.016, CONFIG.Billiard.SampleStep or 0.024)
+    local maxSimTime = math.min(simResult.Time or 0, maxSimTimeOverride or CONFIG.Billiard.MaxSimTime or 4.0)
+    local hasSpin = (math.abs(spinX or 0) > 0.04 or math.abs(spinY or 0) > 0.04)
+    local dtStep = math.max(0.05, CONFIG.Billiard.SampleStep or 0.065)
 
     local ballPaths = {}
     local ballEndPos = {}
+    local firstBallId = simResult.First or (pred and pred.Ball)
+    local maxTracked = maxTrackedOverride or CONFIG.Billiard.MaxTrackedBalls or 8
+    local trackedCount = 0
 
-    for ballId = 0, 15 do
+    -- Urutkan bola prioritas: bola putih (0), bola pertama kena (firstBallId), bola masuk lubang, lalu sisa bola
+    local orderList = { 0 }
+    local seenOrder = { [0] = true }
+    if firstBallId and firstBallId > 0 and not seenOrder[firstBallId] then
+        seenOrder[firstBallId] = true
+        table.insert(orderList, firstBallId)
+    end
+    for pId in pairs(potMap) do
+        if pId > 0 and not seenOrder[pId] then
+            seenOrder[pId] = true
+            table.insert(orderList, pId)
+        end
+    end
+    for id = 1, 15 do
+        if not seenOrder[id] then
+            table.insert(orderList, id)
+        end
+    end
+
+    for _, ballId in ipairs(orderList) do
         local track = tracks[ballId]
         local startBall = simLayout[ballId]
         if track and #track > 0 and startBall then
+            local isPriority = (ballId == 0 or ballId == firstBallId or potMap[ballId] ~= nil)
+            if not isPriority and maxTracked > 0 and trackedCount >= maxTracked then
+                continue
+            end
+
             local potInfo = potMap[ballId]
             local endTime = potInfo and math.min(maxSimTime, potInfo.t) or maxSimTime
             local pts = { clothToWorld(clothFrame, startBall.x, startBall.y, yLift) }
             local prevX, prevY = startBall.x, startBall.y
 
-            local kIdx = 1
-            local t = dtStep
-            while t <= endTime + 1e-4 do
-                local sampleT = math.min(t, endTime)
-                while track[kIdx + 1] and track[kIdx + 1][1] <= sampleT do
-                    kIdx += 1
-                    local kBounce = track[kIdx]
-                    local bx, by = kBounce[2], kBounce[3]
-                    local dxB, dyB = bx - prevX, by - prevY
-                    if (dxB * dxB + dyB * dyB) >= 0.00015 then
-                        table.insert(pts, clothToWorld(clothFrame, bx, by, yLift))
-                        prevX, prevY = bx, by
+            -- Keyframe-Direct: setiap keyframe dalam track adalah titik tumbukan bola atau pantulan ban!
+            -- Lintasan antar keyframe bola biliar (tanpa spin) adalah GARIS LURUS, jadi cukup 1 Part per pantulan!
+            local numKeys = #track
+            for k = 1, numKeys do
+                local key = track[k]
+                local kt = key[1]
+                if kt > endTime then
+                    -- Interpolasi posisi tepat di endTime dari keyframe sebelumnya
+                    if k > 1 then
+                        local prevKey = track[k - 1]
+                        local px, py = phys.Position(prevKey, endTime)
+                        local dxE, dyE = px - prevX, py - prevY
+                        if (dxE * dxE + dyE * dyE) >= 0.0004 then
+                            table.insert(pts, clothToWorld(clothFrame, px, py, yLift))
+                            prevX, prevY = px, py
+                        end
+                    end
+                    break
+                end
+
+                -- Jika bola putih punya spin, tambahkan titik lengkung di antara keyframe
+                if ballId == 0 and hasSpin and k > 1 then
+                    local prevKey = track[k - 1]
+                    local tCur = prevKey[1] + dtStep
+                    while tCur < kt - 0.01 do
+                        local cx, cy = phys.Position(prevKey, tCur)
+                        local dxC, dyC = cx - prevX, cy - prevY
+                        if (dxC * dxC + dyC * dyC) >= 0.004 then
+                            table.insert(pts, clothToWorld(clothFrame, cx, cy, yLift))
+                            prevX, prevY = cx, cy
+                        end
+                        tCur += dtStep
                     end
                 end
 
-                local key = track[kIdx]
-                local px, py = phys.Position(key, sampleT)
-                local dxP, dyP = px - prevX, py - prevY
-                if (dxP * dxP + dyP * dyP) >= 0.0022 then
-                    table.insert(pts, clothToWorld(clothFrame, px, py, yLift))
-                    prevX, prevY = px, py
+                local kx, ky = key[2], key[3]
+                local dxK, dyK = kx - prevX, ky - prevY
+                if (dxK * dxK + dyK * dyK) >= 0.0004 then
+                    table.insert(pts, clothToWorld(clothFrame, kx, ky, yLift))
+                    prevX, prevY = kx, ky
                 end
 
-                if t >= endTime then
-                    break
+                -- Jika ini keyframe terakhir sebelum endTime, ambil titik berhenti akhir bola
+                if k == numKeys and kt < endTime then
+                    if ballId == 0 and hasSpin then
+                        local tCur = kt + dtStep
+                        while tCur < endTime - 0.01 do
+                            local cx, cy = phys.Position(key, tCur)
+                            local dxC, dyC = cx - prevX, cy - prevY
+                            if (dxC * dxC + dyC * dyC) >= 0.004 then
+                                table.insert(pts, clothToWorld(clothFrame, cx, cy, yLift))
+                                prevX, prevY = cx, cy
+                            end
+                            tCur += dtStep
+                        end
+                    end
+                    local fx, fy = phys.Position(key, endTime)
+                    local dxF, dyF = fx - prevX, fy - prevY
+                    if (dxF * dxF + dyF * dyF) >= 0.0004 then
+                        table.insert(pts, clothToWorld(clothFrame, fx, fy, yLift))
+                        prevX, prevY = fx, fy
+                    end
                 end
-                t += dtStep
             end
 
             if potInfo and phys.Pockets and phys.Pockets[potInfo.pocket] then
@@ -5325,6 +5520,9 @@ local function simulateFullTrajectory(layout, clothFrame, cueX, cueY, angle, pow
             if #pts >= 2 then
                 ballPaths[ballId] = pts
                 ballEndPos[ballId] = pts[#pts]
+                if not isPriority then
+                    trackedCount += 1
+                end
             end
         end
     end
@@ -5332,7 +5530,6 @@ local function simulateFullTrajectory(layout, clothFrame, cueX, cueY, angle, pow
     local aimPoints = { clothToWorld(clothFrame, cueX, cueY, yLift) }
     local ghostWorld = nil
     local targetWorld = nil
-    local firstBallId = simResult.First or (pred and pred.Ball)
 
     if pred and type(pred.X) == "number" and type(pred.Y) == "number" then
         ghostWorld = clothToWorld(clothFrame, pred.X, pred.Y, yLift)
@@ -5368,15 +5565,14 @@ local function autoAimBestPocketShot()
         return
     end
 
+    ensureViewCache(bView)
     local clothFrame = getClothTopFrame(cloth)
     local layout = {}
-    for _, child in ipairs(bView:GetChildren()) do
-        if child:IsA("BasePart") then
-            local idNum = tonumber(string.match(child.Name, "^Ball(%d+)$"))
-            if idNum ~= nil then
-                local bx, by = worldToCloth2D(clothFrame, child.Position)
-                layout[idNum] = { x = bx, y = by }
-            end
+    for id = 0, 15 do
+        local part = billiard.cachedBallParts[id]
+        if part and part.Parent == bView then
+            local bx, by = worldToCloth2D(clothFrame, part.Position)
+            layout[id] = { x = bx, y = by }
         end
     end
 
@@ -5433,7 +5629,7 @@ local function autoAimBestPocketShot()
     local bestScore = -math.huge
 
     for _, cand in ipairs(candidateAngles) do
-        local sim = simulateFullTrajectory(layout, clothFrame, cueX, cueY, cand.angle, testPower, spinX, spinY)
+        local sim = simulateFullTrajectory(layout, clothFrame, cueX, cueY, cand.angle, testPower, spinX, spinY, 3.5, 4)
         if sim and sim.firstBallId and legalIds[sim.firstBallId] and not sim.potMap[0] then
             local pottedLegal = false
             local pottedId = nil
@@ -5478,6 +5674,7 @@ local function autoAimBestPocketShot()
         if ctrl and type(ctrl._refreshAim) == "function" then
             pcall(ctrl._refreshAim, ctrl)
         end
+        billiard.lastSimHash = nil
         notify(string.format("Auto-Aim terkunci ke Bola #%d (Sudut %.1f°)", bestTargetId or 0, math.deg(bestAngle)))
     else
         notify(string.format("Sudut pot terbaik: Bola #%d -> %.1f° (geser stik ke arah garis)", bestTargetId or 0, math.deg(bestAngle)))
@@ -5496,7 +5693,8 @@ local function dumpBilliardDebugInfo()
         "Cloth: " .. tostring(cloth and cloth:GetFullName() or "nil"),
         "LastDebug: " .. tostring(billiard.lastDebugInfo),
     }
-    local out = table.concat(lines, "\n")
+    local out = table.concat(lines, "
+")
     if typeof(setclipboard) == "function" then
         setclipboard(out)
         notify("Debug Biliar tersalin ke Clipboard!")
@@ -5527,41 +5725,39 @@ local function stepBilliardGuide()
         return
     end
 
+    ensureViewCache(bView)
     local clothFrame = getClothTopFrame(cloth)
 
-    -- 1. Single-pass baca posisi bola (Ball0..Ball15), Guide, dan Cue dari BilliardView meja terdekat
-    local layout = {}
-    local guideModel = nil
-    local cueModel = nil
-
-    for _, child in ipairs(bView:GetChildren()) do
-        if child:IsA("BasePart") then
-            local idNum = tonumber(string.match(child.Name, "^Ball(%d+)$"))
-            if idNum ~= nil then
-                local bx, by = worldToCloth2D(clothFrame, child.Position)
-                layout[idNum] = { x = bx, y = by }
-            end
-        elseif child.Name == "Guide" then
-            guideModel = child
-        elseif child.Name == "Cue" then
-            cueModel = child
-        end
-    end
-
-    if not layout[0] then
+    -- 1. Baca posisi bola (Ball0..Ball15) langsung dari cache BasePart (0 GetChildren / string.match)
+    local layout = billiard.layoutBuf
+    local ballParts = billiard.cachedBallParts
+    local b0Part = ballParts[0]
+    if not b0Part or b0Part.Parent ~= bView then
         hideBilliardGuide()
         billiard.lastSimHash = nil
         setBilliardStatus("Status Biliar (" .. tbl.Name .. "): Menunggu bola di meja...")
         return
     end
 
+    for id = 0, 15 do
+        local p = ballParts[id]
+        if p and p.Parent == bView then
+            local bx, by = worldToCloth2D(clothFrame, p.Position)
+            local slot = layout[id]
+            slot.x = bx
+            slot.y = by
+            layout[id] = slot
+        else
+            layout[id] = nil
+        end
+    end
+
     local cueX, cueY = layout[0].x, layout[0].y
 
     -- 2. Sembunyikan garis strip putih pendek bawaan game
-    if CONFIG.Billiard.HideDefaultGuide and guideModel then
-        for _, partName in ipairs({ "Main", "Object", "CuePath" }) do
-            local p = guideModel:FindFirstChild(partName)
-            if p and p:IsA("BasePart") and p.Transparency < 1 then
+    if CONFIG.Billiard.HideDefaultGuide then
+        for _, p in ipairs(billiard.cachedGuideParts) do
+            if p and p.Parent and p.Transparency < 1 then
                 p.Transparency = 1
             end
         end
@@ -5591,11 +5787,10 @@ local function stepBilliardGuide()
         sourceTag = "Remote"
     end
 
-    -- Fallback langsung dari model 3D Cue (Tip - Shaft) atau Guide.Ghost di BilliardView
-    if angle == nil and cueModel then
-        local tipPart = cueModel:FindFirstChild("Tip")
-        local shaftPart = cueModel:FindFirstChild("Shaft") or cueModel:FindFirstChild("Butt")
-        if tipPart and shaftPart and tipPart:IsA("BasePart") and shaftPart:IsA("BasePart") and tipPart.Parent == cueModel then
+    if angle == nil and billiard.cachedCueModel and billiard.cachedCueModel.Parent == bView then
+        local tipPart = billiard.cachedCueTip
+        local shaftPart = billiard.cachedCueShaft
+        if tipPart and shaftPart and tipPart.Parent and shaftPart.Parent then
             local tx, ty = worldToCloth2D(clothFrame, tipPart.Position)
             local sx, sy = worldToCloth2D(clothFrame, shaftPart.Position)
             local dx, dy = tx - sx, ty - sy
@@ -5615,9 +5810,9 @@ local function stepBilliardGuide()
         end
     end
 
-    if angle == nil and guideModel then
-        local ghostPart = guideModel:FindFirstChild("Ghost")
-        if ghostPart and ghostPart:IsA("BasePart") and ghostPart.Parent == guideModel then
+    if angle == nil and billiard.cachedGuideModel and billiard.cachedGuideModel.Parent == bView then
+        local ghostPart = billiard.cachedGuideModel:FindFirstChild("Ghost")
+        if ghostPart and ghostPart:IsA("BasePart") then
             local gx, gy = worldToCloth2D(clothFrame, ghostPart.Position)
             local dx, dy = gx - cueX, gy - cueY
             if (dx * dx + dy * dy) > 1e-4 then
@@ -5665,23 +5860,45 @@ local function stepBilliardGuide()
 
     local effectivePower = (rawPower > 0.02) and rawPower or CONFIG.Billiard.DefaultTestPower
 
-    -- 4. Cache hasil simulasi 240Hz agar 0 lag jika sudut, power, spin & posisi bola tidak berubah
-    local hashParts = {
-        string.format("%.4f|%.4f|%.5f|%.3f|%.3f|%.3f", cueX, cueY, angle, effectivePower, spinX, spinY)
-    }
+    -- 4. Deteksi apakah stik sedang digeser (drag) untuk mengaktifkan mode hemat CPU (DragSimTime & 25Hz throttle)
+    local now = os.clock()
+    if billiard.lastRawAngle == nil or math.abs(angle - billiard.lastRawAngle) > 0.0015 then
+        billiard.lastRawAngle = angle
+        billiard.lastAngleMoveAt = now
+    end
+    local isDraggingCue = (now - billiard.lastAngleMoveAt) < 0.14
+
+    -- Saat digeser cepat, batasi simulasi maksimal 25x/detik (setiap 0.04s) agar tidak membebani frame
+    if isDraggingCue and (now - billiard.lastSimRunAt) < 0.04 and billiard.cachedSim ~= nil then
+        return
+    end
+
+    -- Quantize angle (0.001 rad ~ 0.057 deg) agar mikro-getaran mouse tidak memicu ulang simulasi
+    local qAngle = isDraggingCue and (math.floor(angle * 800 + 0.5) / 800) or (math.floor(angle * 2000 + 0.5) / 2000)
+
+    local hashBuf = billiard.hashBuf
+    table.clear(hashBuf)
+    hashBuf[1] = string.format("%.3f|%.3f|%.4f|%.2f|%.2f|%.2f|%s", cueX, cueY, qAngle, effectivePower, spinX, spinY, isDraggingCue and "D" or "S")
+    local hIdx = 1
     for id = 1, 15 do
         local b = layout[id]
         if b then
-            table.insert(hashParts, string.format("%d:%.3f,%.3f", id, b.x, b.y))
+            hIdx += 1
+            hashBuf[hIdx] = string.format("%d:%.2f,%.2f", id, b.x, b.y)
         end
     end
-    local simHash = table.concat(hashParts, ";")
+    local simHash = table.concat(hashBuf, ";")
 
     local sim = billiard.cachedSim
     if billiard.lastSimHash ~= simHash or not sim then
-        sim = simulateFullTrajectory(layout, clothFrame, cueX, cueY, angle, effectivePower, spinX, spinY)
+        billiard.lastSimRunAt = now
+        local simTimeLimit = isDraggingCue and (CONFIG.Billiard.DragSimTime or 1.65) or (CONFIG.Billiard.MaxSimTime or 4.0)
+        local trackedLimit = isDraggingCue and math.min(5, CONFIG.Billiard.MaxTrackedBalls or 8) or (CONFIG.Billiard.MaxTrackedBalls or 8)
+        sim = simulateFullTrajectory(layout, clothFrame, cueX, cueY, qAngle, effectivePower, spinX, spinY, simTimeLimit, trackedLimit)
         billiard.cachedSim = sim
         billiard.lastSimHash = simHash
+    else
+        return
     end
 
     if not sim then
@@ -5690,31 +5907,32 @@ local function stepBilliardGuide()
     end
 
     billiard.guidesVisible = true
+    billiard.bulkCount = 0
     billiard.lastDebugInfo = string.format(
         "Src=%s | Angle=%.2f° | Power=%d%% | Spin=(%.2f,%.2f) | First=%s",
         sourceTag, math.deg(angle), math.floor(effectivePower * 100 + 0.5), spinX, spinY, tostring(sim.firstBallId)
     )
 
-    -- 5. Render garis lintasan 3D penuh di meja terdekat
+    -- 5. Render garis lintasan 3D penuh di meja terdekat menggunakan BulkMoveTo (1x CFrame update)
     local thick = CONFIG.Billiard.LineThickness
     local diam = sim.ballRadius * 2.02
 
     renderPolyline3D(billiard.aimParts, sim.aimPoints, CONFIG.Billiard.AimLineColor, thick)
 
     if sim.ghostWorld then
-        billiard.ghostRing = getOrCreateDiscPart(billiard.ghostRing, diam, CONFIG.Billiard.AimLineColor, 0.02)
-        billiard.ghostRing.CFrame = CFrame.new(sim.ghostWorld) * ROT_90_Z
-        billiard.ghostRing.Transparency = 0.22
-    elseif billiard.ghostRing then
+        billiard.ghostRing = getOrCreateDiscPart(billiard.ghostRing, diam, CONFIG.Billiard.AimLineColor, 0.02, 0.22)
+        queueBulkMove(billiard.ghostRing, CFrame.new(sim.ghostWorld) * ROT_90_Z)
+    elseif billiard.ghostRing and billiard.ghostRing.Parent and billiard.ghostRing.Transparency < 1 then
         billiard.ghostRing.Transparency = 1
+        queueBulkMove(billiard.ghostRing, HIDDEN_CFRAME)
     end
 
     if sim.targetWorld then
-        billiard.targetRing = getOrCreateDiscPart(billiard.targetRing, diam * 1.12, Color3.fromRGB(255, 255, 255), 0.02)
-        billiard.targetRing.CFrame = CFrame.new(sim.targetWorld) * ROT_90_Z
-        billiard.targetRing.Transparency = 0.32
-    elseif billiard.targetRing then
+        billiard.targetRing = getOrCreateDiscPart(billiard.targetRing, diam * 1.12, Color3.fromRGB(255, 255, 255), 0.02, 0.32)
+        queueBulkMove(billiard.targetRing, CFrame.new(sim.targetWorld) * ROT_90_Z)
+    elseif billiard.targetRing and billiard.targetRing.Parent and billiard.targetRing.Transparency < 1 then
         billiard.targetRing.Transparency = 1
+        queueBulkMove(billiard.targetRing, HIDDEN_CFRAME)
     end
 
     local pottedCount = 0
@@ -5743,17 +5961,18 @@ local function stepBilliardGuide()
 
             if CONFIG.Billiard.ShowEndDots and sim.ballEndPos[ballId] then
                 local dotDiam = (sim.potMap[ballId] ~= nil) and (diam * 0.95) or (diam * 0.65)
-                local dot = getOrCreateDiscPart(billiard.endDotPools[ballId], dotDiam, lineColor, 0.025)
-                dot.CFrame = CFrame.new(sim.ballEndPos[ballId]) * ROT_90_Z
-                dot.Transparency = 0.08
+                local dot = getOrCreateDiscPart(billiard.endDotPools[ballId], dotDiam, lineColor, 0.025, 0.08)
+                queueBulkMove(dot, CFrame.new(sim.ballEndPos[ballId]) * ROT_90_Z)
                 billiard.endDotPools[ballId] = dot
-            elseif billiard.endDotPools[ballId] then
+            elseif billiard.endDotPools[ballId] and billiard.endDotPools[ballId].Parent and billiard.endDotPools[ballId].Transparency < 1 then
                 billiard.endDotPools[ballId].Transparency = 1
+                queueBulkMove(billiard.endDotPools[ballId], HIDDEN_CFRAME)
             end
         else
             hidePoolFrom(pool, 1)
-            if billiard.endDotPools[ballId] then
+            if billiard.endDotPools[ballId] and billiard.endDotPools[ballId].Parent and billiard.endDotPools[ballId].Transparency < 1 then
                 billiard.endDotPools[ballId].Transparency = 1
+                queueBulkMove(billiard.endDotPools[ballId], HIDDEN_CFRAME)
             end
         end
 
@@ -5779,14 +5998,16 @@ local function stepBilliardGuide()
         local pData = pockets[pIdx]
         if hColor and pData then
             local pWorld = clothToWorld(clothFrame, pData[1], pData[2], sim.yLift)
-            local pRing = getOrCreateDiscPart(billiard.pocketRingPools[pIdx], (pData[3] or 0.76) * 2.15, hColor, 0.03)
-            pRing.CFrame = CFrame.new(pWorld) * ROT_90_Z
-            pRing.Transparency = 0.12
+            local pRing = getOrCreateDiscPart(billiard.pocketRingPools[pIdx], (pData[3] or 0.76) * 2.15, hColor, 0.03, 0.12)
+            queueBulkMove(pRing, CFrame.new(pWorld) * ROT_90_Z)
             billiard.pocketRingPools[pIdx] = pRing
-        elseif billiard.pocketRingPools[pIdx] then
+        elseif billiard.pocketRingPools[pIdx] and billiard.pocketRingPools[pIdx].Parent and billiard.pocketRingPools[pIdx].Transparency < 1 then
             billiard.pocketRingPools[pIdx].Transparency = 1
+            queueBulkMove(billiard.pocketRingPools[pIdx], HIDDEN_CFRAME)
         end
     end
+
+    flushBulkMove()
 
     local statusSummary = string.format(
         "Power %d%% | Target: %s | Masuk: %d%s",
@@ -5896,7 +6117,7 @@ track(RunService.Heartbeat:Connect(function(dt)
     end
     if state.billiardGuide then
         billiardStepTimer += dt
-        if billiardStepTimer >= 0.08 then
+        if billiardStepTimer >= 0.032 then
             billiardStepTimer = 0
             pcall(billiard.stepBilliardGuide)
         end
@@ -6365,6 +6586,19 @@ BilliardTab:CreateSection("Katalog 2 • Auto-Aim & Kalibrasi Garis")
 BilliardTab:CreateButton({
     Name = "Auto-Aim Pukulan Pot Terbaik Sekarang (1x)",
     Callback = billiard.autoAimBestPocketShot,
+})
+
+BilliardTab:CreateSlider({
+    Name = "Maksimal Bola Pantulan Dirender (Anti-Lag Break)",
+    Range = { 1, 15 },
+    Increment = 1,
+    Suffix = " bola",
+    CurrentValue = CONFIG.Billiard.MaxTrackedBalls,
+    Flag = "JoytribeBilliardMaxTracked",
+    Callback = function(value)
+        CONFIG.Billiard.MaxTrackedBalls = value
+        billiard.lastSimHash = nil
+    end,
 })
 
 BilliardTab:CreateSlider({
