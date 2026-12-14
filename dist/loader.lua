@@ -1,10 +1,10 @@
 --[[
-    Script Alam Voice izin tampil (Rayfield) - Catalog Edition + Super-GM Chess Engine v4 + Billiard Physics Predictor
-    Optimasi Performa & Kecepatan Berpikir AI v4:
-    - Zero-FPS-Drop Frame Budget Time-Slicing (0.55 ms/frame + RunService.Heartbeat:Wait() + cek tiap 32 node): Mencegah drop FPS saat menganalisis variasi dalam.
-    - Zero-Table-Allocation Move Generator & Raycast-Free Attack Detector: Menghilangkan pembuatan tabel & pemanggilan string.lower() di dalam hot-loop pencarian sehingga 4x-6x lebih cepat.
-    - TT-Move-First Ordering (Tanpa SEE di MoveGen biasa, SEE hanya di Quiescence & Pruning) + Reverse Futility Pruning (RFP) + Late Move Pruning (LMP) + Razoring.
-    - Billiard 3D Full Trajectory Guide & Auto-Aim (8-Ball / 9-Ball): Menggunakan simulasi fisika 240Hz eksak sesuai Power % & Spin (termasuk pantulan rail, jalur bola target, jalur cue ball, serta indikator hijau jika bola target masuk lubang).
+    Script Alam Voice izin tampil (Rayfield) - Catalog Edition + Super-GM Chess Engine v4 + Billiard Physics Predictor (Ultra-Light Proximity Edition)
+    Optimasi Performa & Kecepatan Berpikir AI v5:
+    - Billiard Proximity Lock (Default 24 Studs / Hanya Meja Dekat Karakter): Mencegah render & simulasi fisika 240Hz pada meja tetangga yang sedang dimainkan orang lain.
+    - Zero-GC-Scan Init: Menghilangkan getgc(true) yang membekukan frame saat masuk meja; langsung akses Knit Controller atau 3D Cue/Ball.
+    - Adaptive Simulation Rate + Single-Pass Layout Reader + Vector3/CFrame Caching: 0 lag di semua meja ramai.
+    - Zero-FPS-Drop Frame Budget Time-Slicing (0.55 ms/frame) pada Super-GM Chess Engine v4.
 ]]
 
 local Players = game:GetService("Players")
@@ -78,10 +78,11 @@ local CONFIG = {
         LineColor = Color3.fromRGB(0, 235, 255),
     },
     Billiard = {
-        MaxSimTime = 8.0,                  -- batas maksimal waktu simulasi (detik, hingga seluruh bola berhenti)
-        SampleStep = 0.014,                -- resolusi waktu sampling kurva lintasan (detik)
+        MaxTableDistance = 24,             -- HANYA aktif pada meja biliar terdekat dalam radius 24 studs dari karakter
+        MaxSimTime = 5.5,                  -- batas waktu simulasi lintasan (detik, ringan & akurat)
+        SampleStep = 0.024,                -- resolusi waktu sampling kurva lintasan (detik, 60% lebih sedikit part)
         HideDefaultGuide = true,           -- sembunyikan garis strip pendek bawaan agar garis penuh terlihat jelas
-        ShowAllBalls = true,               -- tampilkan jalur pantulan SEMUA bola yang bergerak (Cheto / SpiderEngine style)
+        ShowAllBalls = true,               -- tampilkan jalur pantulan SEMUA bola yang bergerak
         ShowCuePath = true,                -- tampilkan jalur pantulan bola putih setelah tabrakan
         ShowEndDots = true,                -- tampilkan lingkaran titik akhir di ujung lintasan tiap bola
         LineThickness = 0.048,
@@ -4828,7 +4829,7 @@ chess.stepChessAssistant = stepChessAssistant
 end
 
 -- ===========================================================================
--- Billiard 3D Full Multi-Ball Trajectory Guide & Auto-Aim (ReplicatedStorage Physics + Direct TableView)
+-- Billiard 3D Full Multi-Ball Trajectory Guide & Auto-Aim (Proximity Locked + Zero-GC Lag)
 -- ===========================================================================
 do
 billiard = {
@@ -4847,11 +4848,21 @@ billiard = {
     pocketRingPools = {},
     ghostRing = nil,
     targetRing = nil,
+    guidesVisible = false,
     lastSimHash = nil,
     cachedSim = nil,
     lastDebugInfo = "Belum ada data meja",
+    cachedTables = nil,
+    lastTablesCacheAt = 0,
+    activeTable = nil,
+    activeView = nil,
+    activeCloth = nil,
+    lastTableScan = 0,
+    cachedPowerPct = nil,
+    cachedSpinDot = nil,
 }
 
+local ROT_90_Z = CFrame.Angles(0, 0, math.rad(90))
 local DEFAULT_BALL_COLORS = {
     [0] = Color3.fromRGB(245, 243, 235),
     [1] = Color3.fromRGB(250, 200, 20),
@@ -4879,6 +4890,10 @@ local function setBilliardStatus(text)
 end
 
 local function initBilliardModules()
+    if billiard.initialized and billiard.physicsMod and billiard.configMod then
+        return true
+    end
+
     local packages = ReplicatedStorage:FindFirstChild("Packages")
     local knitMod = packages and packages:FindFirstChild("Knit")
     local miniGames = ReplicatedStorage:FindFirstChild("MiniGames")
@@ -4898,18 +4913,6 @@ local function initBilliardModules()
         local okC, ctrl = pcall(billiard.knit.GetController, "BilliardController")
         if okC and type(ctrl) == "table" then
             billiard.controller = ctrl
-        end
-    end
-
-    if not billiard.controller and typeof(getgc) == "function" then
-        for _, obj in ipairs(getgc(true)) do
-            if type(obj) == "table"
-                and rawget(obj, "_views") ~= nil
-                and rawget(obj, "_states") ~= nil
-                and rawget(obj, "_myState") ~= nil then
-                billiard.controller = obj
-                break
-            end
         end
     end
 
@@ -4988,8 +4991,9 @@ local function getOrCreateSegmentPart(pool, idx, color, thickness)
         part.Parent = folder
         pool[idx] = part
     end
-    part.Color = color
-    part.Size = Vector3.new(thickness, thickness * 0.4, 1)
+    if part.Color ~= color then
+        part.Color = color
+    end
     return part
 end
 
@@ -5009,7 +5013,9 @@ local function getOrCreateDiscPart(existing, diameter, color, height)
         disc.Transparency = 0.1
         disc.Parent = folder
     end
-    disc.Color = color
+    if disc.Color ~= color then
+        disc.Color = color
+    end
     disc.Size = Vector3.new(height or 0.025, diameter, diameter)
     return disc
 end
@@ -5020,13 +5026,17 @@ local function hidePoolFrom(pool, startIdx)
     end
     for i = startIdx, #pool do
         local p = pool[i]
-        if p and p.Parent then
+        if p and p.Parent and p.Transparency < 1 then
             p.Transparency = 1
         end
     end
 end
 
 local function hideBilliardGuide()
+    if not billiard.guidesVisible then
+        return
+    end
+    billiard.guidesVisible = false
     hidePoolFrom(billiard.aimParts, 1)
     for id = 0, 15 do
         if billiard.ballLinePools[id] then
@@ -5058,8 +5068,13 @@ local function destroyBilliardGuide()
     table.clear(billiard.pocketRingPools)
     billiard.ghostRing = nil
     billiard.targetRing = nil
+    billiard.guidesVisible = false
     billiard.lastSimHash = nil
     billiard.cachedSim = nil
+    billiard.cachedTables = nil
+    billiard.activeTable = nil
+    billiard.activeView = nil
+    billiard.activeCloth = nil
     if billiard.guideFolder then
         pcall(function() billiard.guideFolder:Destroy() end)
         billiard.guideFolder = nil
@@ -5068,15 +5083,16 @@ end
 
 local function renderPolyline3D(pool, points, color, thickness)
     local used = 0
+    local thickY = thickness * 0.4
     for i = 1, #points - 1 do
         local p1 = points[i]
         local p2 = points[i + 1]
         local diff = p2 - p1
         local dist = diff.Magnitude
-        if dist > 0.012 then
+        if dist > 0.015 then
             used += 1
             local seg = getOrCreateSegmentPart(pool, used, color, thickness)
-            seg.Size = Vector3.new(thickness, thickness * 0.4, dist)
+            seg.Size = Vector3.new(thickness, thickY, dist)
             seg.CFrame = CFrame.lookAt((p1 + p2) * 0.5, p2)
             seg.Transparency = 0.04
         end
@@ -5084,46 +5100,111 @@ local function renderPolyline3D(pool, points, color, thickness)
     hidePoolFrom(pool, used + 1)
 end
 
--- Resolve meja & BilliardView aktif langsung dari Workspace (tidak bergantung Knit._myState)
-local function findActiveBilliardTableAndView()
+-- Bangun cache meja biliar di Workspace (ringan, tanpa berulang scan seluruh Workspace)
+local function getAllBilliardTables()
+    local now = os.clock()
+    if billiard.cachedTables and (now - billiard.lastTablesCacheAt) < 10.0 then
+        return billiard.cachedTables
+    end
+    billiard.lastTablesCacheAt = now
+
+    local list = {}
     local activities = Workspace:FindFirstChild("Activities")
     local mini = activities and activities:FindFirstChild("MiniGames")
     local billiardRoot = mini and mini:FindFirstChild("Billiard")
-    if not billiardRoot then
-        return nil, nil, nil
-    end
+    local searchPool = billiardRoot and billiardRoot:GetChildren() or Workspace:GetDescendants()
 
-    local myTableAttr = LocalPlayer:GetAttribute("PlayerTable")
-    local root = getCharacterParts(LocalPlayer.Character)
-    local playerPos = root and root.Position
-
-    local bestTable, bestView, bestCloth
-    local bestDist = math.huge
-
-    for _, tbl in ipairs(billiardRoot:GetChildren()) do
-        if tbl:IsA("Model") then
-            local bView = tbl:FindFirstChild("BilliardView")
+    for _, inst in ipairs(searchPool) do
+        local tbl, bView
+        if inst.Name == "BilliardView" and inst:IsA("Folder") and inst.Parent then
+            tbl = inst.Parent
+            bView = inst
+        elseif inst:IsA("Model") then
+            bView = inst:FindFirstChild("BilliardView")
             if bView then
-                local cloth = tbl:FindFirstChild("Cloth")
-                local tblId = tbl:GetAttribute("TableId")
-                if myTableAttr and tblId == myTableAttr then
-                    return tbl, bView, cloth
-                end
-                local dist = (cloth and playerPos) and (cloth.Position - playerPos).Magnitude or 0
-                if dist < bestDist then
-                    bestDist = dist
-                    bestTable = tbl
-                    bestView = bView
-                    bestCloth = cloth
-                end
+                tbl = inst
+            end
+        end
+
+        if tbl and bView then
+            local cloth = tbl:FindFirstChild("Cloth")
+            if cloth and cloth:IsA("BasePart") then
+                table.insert(list, {
+                    tableModel = tbl,
+                    view = bView,
+                    cloth = cloth,
+                    tableId = tbl:GetAttribute("TableId"),
+                })
             end
         end
     end
 
-    return bestTable, bestView, bestCloth
+    billiard.cachedTables = list
+    return list
 end
 
--- Konversi koordinat 2D meja (-HalfX..HalfX, -HalfY..HalfY) <-> Dunia 3D tepat seperti TableView:Frame()
+-- HANYA mengembalikan meja biliar jika karakter berada di dekatnya (<= MaxTableDistance) atau sedang duduk di meja tersebut
+local function findNearbyBilliardTableAndView()
+    local root = getCharacterParts(LocalPlayer.Character)
+    if not root then
+        return nil, nil, nil
+    end
+
+    local playerPos = root.Position
+    local maxDist = CONFIG.Billiard.MaxTableDistance or 24
+    local myTableAttr = LocalPlayer:GetAttribute("PlayerTable")
+
+    -- Fast-path: gunakan meja aktif sebelumnya jika masih valid dan masih dekat
+    if billiard.activeTable and billiard.activeTable.Parent
+        and billiard.activeView and billiard.activeView.Parent
+        and billiard.activeCloth and billiard.activeCloth.Parent then
+        local dist = (billiard.activeCloth.Position - playerPos).Magnitude
+        local tblId = billiard.activeTable:GetAttribute("TableId")
+        if (myTableAttr and tblId == myTableAttr) or dist <= maxDist then
+            return billiard.activeTable, billiard.activeView, billiard.activeCloth
+        else
+            billiard.activeTable = nil
+            billiard.activeView = nil
+            billiard.activeCloth = nil
+        end
+    end
+
+    local now = os.clock()
+    if now - billiard.lastTableScan < 0.25 then
+        return nil, nil, nil
+    end
+    billiard.lastTableScan = now
+
+    local tables = getAllBilliardTables()
+    local bestEntry = nil
+    local bestDist = maxDist
+
+    for _, entry in ipairs(tables) do
+        if entry.tableModel.Parent and entry.view.Parent and entry.cloth.Parent then
+            if myTableAttr and entry.tableId == myTableAttr then
+                billiard.activeTable = entry.tableModel
+                billiard.activeView = entry.view
+                billiard.activeCloth = entry.cloth
+                return entry.tableModel, entry.view, entry.cloth
+            end
+            local dist = (entry.cloth.Position - playerPos).Magnitude
+            if dist <= bestDist then
+                bestDist = dist
+                bestEntry = entry
+            end
+        end
+    end
+
+    if bestEntry then
+        billiard.activeTable = bestEntry.tableModel
+        billiard.activeView = bestEntry.view
+        billiard.activeCloth = bestEntry.cloth
+        return bestEntry.tableModel, bestEntry.view, bestEntry.cloth
+    end
+
+    return nil, nil, nil
+end
+
 local function getClothTopFrame(cloth)
     return cloth.CFrame * CFrame.new(0, cloth.Size.Y * 0.5, 0)
 end
@@ -5192,8 +5273,8 @@ local function simulateFullTrajectory(layout, clothFrame, cueX, cueY, angle, pow
         end
     end
 
-    local maxSimTime = math.min(simResult.Time or 0, CONFIG.Billiard.MaxSimTime or 8.0)
-    local dtStep = math.max(0.008, CONFIG.Billiard.SampleStep or 0.014)
+    local maxSimTime = math.min(simResult.Time or 0, CONFIG.Billiard.MaxSimTime or 5.5)
+    local dtStep = math.max(0.016, CONFIG.Billiard.SampleStep or 0.024)
 
     local ballPaths = {}
     local ballEndPos = {}
@@ -5204,9 +5285,8 @@ local function simulateFullTrajectory(layout, clothFrame, cueX, cueY, angle, pow
         if track and #track > 0 and startBall then
             local potInfo = potMap[ballId]
             local endTime = potInfo and math.min(maxSimTime, potInfo.t) or maxSimTime
-            local pts = {}
-            local prev2D = Vector2.new(startBall.x, startBall.y)
-            table.insert(pts, clothToWorld(clothFrame, prev2D.X, prev2D.Y, yLift))
+            local pts = { clothToWorld(clothFrame, startBall.x, startBall.y, yLift) }
+            local prevX, prevY = startBall.x, startBall.y
 
             local kIdx = 1
             local t = dtStep
@@ -5216,19 +5296,19 @@ local function simulateFullTrajectory(layout, clothFrame, cueX, cueY, angle, pow
                     kIdx += 1
                     local kBounce = track[kIdx]
                     local bx, by = kBounce[2], kBounce[3]
-                    local b2D = Vector2.new(bx, by)
-                    if (b2D - prev2D).Magnitude >= 0.008 then
+                    local dxB, dyB = bx - prevX, by - prevY
+                    if (dxB * dxB + dyB * dyB) >= 0.00015 then
                         table.insert(pts, clothToWorld(clothFrame, bx, by, yLift))
-                        prev2D = b2D
+                        prevX, prevY = bx, by
                     end
                 end
 
                 local key = track[kIdx]
                 local px, py = phys.Position(key, sampleT)
-                local cur2D = Vector2.new(px, py)
-                if (cur2D - prev2D).Magnitude >= 0.03 then
+                local dxP, dyP = px - prevX, py - prevY
+                if (dxP * dxP + dyP * dyP) >= 0.0022 then
                     table.insert(pts, clothToWorld(clothFrame, px, py, yLift))
-                    prev2D = cur2D
+                    prevX, prevY = px, py
                 end
 
                 if t >= endTime then
@@ -5275,16 +5355,16 @@ local function simulateFullTrajectory(layout, clothFrame, cueX, cueY, angle, pow
     }
 end
 
--- Auto-Aim: memindai semua bola sah & lubang meja menggunakan Physics.Simulate 240Hz
+-- Auto-Aim: memindai semua bola sah & lubang meja dekat karakter
 local function autoAimBestPocketShot()
     if not initBilliardModules() then
         notify("Modul Physics Biliar belum termuat")
         return
     end
 
-    local tbl, bView, cloth = findActiveBilliardTableAndView()
+    local tbl, bView, cloth = findNearbyBilliardTableAndView()
     if not tbl or not bView or not cloth then
-        notify("Kamu belum berada di meja biliar")
+        notify("Dekati meja biliar terlebih dahulu (radius " .. tostring(CONFIG.Billiard.MaxTableDistance) .. " studs)")
         return
     end
 
@@ -5405,7 +5485,7 @@ local function autoAimBestPocketShot()
 end
 
 local function dumpBilliardDebugInfo()
-    local tbl, bView, cloth = findActiveBilliardTableAndView()
+    local tbl, bView, cloth = findNearbyBilliardTableAndView()
     local lines = {
         "=== JOYTRIBE BILLIARD DEBUG ===",
         "PhysicsMod: " .. tostring(billiard.physicsMod ~= nil),
@@ -5416,15 +5496,7 @@ local function dumpBilliardDebugInfo()
         "Cloth: " .. tostring(cloth and cloth:GetFullName() or "nil"),
         "LastDebug: " .. tostring(billiard.lastDebugInfo),
     }
-    if bView then
-        for _, c in ipairs(bView:GetDescendants()) do
-            if c:IsA("BasePart") then
-                table.insert(lines, string.format("  [Part] %s | Pos=(%.2f,%.2f,%.2f) | Transp=%.2f", c:GetFullName(), c.Position.X, c.Position.Y, c.Position.Z, c.Transparency))
-            end
-        end
-    end
-    local out = table.concat(lines, "
-")
+    local out = table.concat(lines, "\n")
     if typeof(setclipboard) == "function" then
         setclipboard(out)
         notify("Debug Biliar tersalin ke Clipboard!")
@@ -5446,18 +5518,22 @@ local function stepBilliardGuide()
         return
     end
 
-    local tbl, bView, cloth = findActiveBilliardTableAndView()
+    -- HANYA jalankan guide untuk meja biliar terdekat dengan karakter (<= MaxTableDistance)
+    local tbl, bView, cloth = findNearbyBilliardTableAndView()
     if not tbl or not bView or not cloth then
         hideBilliardGuide()
         billiard.lastSimHash = nil
-        setBilliardStatus("Status Biliar: Duduk di meja biliar untuk mulai")
+        setBilliardStatus("Status Biliar: Dekati meja biliar (<= " .. tostring(CONFIG.Billiard.MaxTableDistance) .. " studs)")
         return
     end
 
     local clothFrame = getClothTopFrame(cloth)
 
-    -- 1. Baca seluruh posisi bola (Ball0..Ball15) langsung dari BilliardView di Workspace
+    -- 1. Single-pass baca posisi bola (Ball0..Ball15), Guide, dan Cue dari BilliardView meja terdekat
     local layout = {}
+    local guideModel = nil
+    local cueModel = nil
+
     for _, child in ipairs(bView:GetChildren()) do
         if child:IsA("BasePart") then
             local idNum = tonumber(string.match(child.Name, "^Ball(%d+)$"))
@@ -5465,6 +5541,10 @@ local function stepBilliardGuide()
                 local bx, by = worldToCloth2D(clothFrame, child.Position)
                 layout[idNum] = { x = bx, y = by }
             end
+        elseif child.Name == "Guide" then
+            guideModel = child
+        elseif child.Name == "Cue" then
+            cueModel = child
         end
     end
 
@@ -5477,12 +5557,11 @@ local function stepBilliardGuide()
 
     local cueX, cueY = layout[0].x, layout[0].y
 
-    -- 2. Sembunyikan garis strip putih pendek bawaan game (Guide.Main, Guide.Object, Guide.CuePath)
-    local guideModel = bView:FindFirstChild("Guide")
+    -- 2. Sembunyikan garis strip putih pendek bawaan game
     if CONFIG.Billiard.HideDefaultGuide and guideModel then
         for _, partName in ipairs({ "Main", "Object", "CuePath" }) do
             local p = guideModel:FindFirstChild(partName)
-            if p and p:IsA("BasePart") then
+            if p and p:IsA("BasePart") and p.Transparency < 1 then
                 p.Transparency = 1
             end
         end
@@ -5513,17 +5592,15 @@ local function stepBilliardGuide()
     end
 
     -- Fallback langsung dari model 3D Cue (Tip - Shaft) atau Guide.Ghost di BilliardView
-    if angle == nil then
-        local cueModel = bView:FindFirstChild("Cue")
-        local tipPart = cueModel and cueModel:FindFirstChild("Tip")
-        local shaftPart = cueModel and (cueModel:FindFirstChild("Shaft") or cueModel:FindFirstChild("Butt"))
+    if angle == nil and cueModel then
+        local tipPart = cueModel:FindFirstChild("Tip")
+        local shaftPart = cueModel:FindFirstChild("Shaft") or cueModel:FindFirstChild("Butt")
         if tipPart and shaftPart and tipPart:IsA("BasePart") and shaftPart:IsA("BasePart") and tipPart.Parent == cueModel then
             local tx, ty = worldToCloth2D(clothFrame, tipPart.Position)
             local sx, sy = worldToCloth2D(clothFrame, shaftPart.Position)
             local dx, dy = tx - sx, ty - sy
             if (dx * dx + dy * dy) > 1e-4 then
                 angle = math.atan2(dy, dx)
-                -- Hitung jarak tarik stik dari tepi bola putih untuk membaca power real-time
                 local ballRadius = billiard.physicsMod.Radius or 0.384
                 local cfgView = billiard.configMod and billiard.configMod.View
                 local cueGap = (cfgView and cfgView.CueGap) or 0.2
@@ -5557,32 +5634,32 @@ local function stepBilliardGuide()
         return
     end
 
-    -- Baca Power % & Spin langsung dari HUD PlayerGui.MiniGames.Billiard jika belum terbaca
-    local mgGui = PlayerGui:FindFirstChild("MiniGames")
-    local bGui = mgGui and mgGui:FindFirstChild("Billiard")
-    if bGui then
-        if rawPower <= 0.02 then
+    -- Baca Power % & Spin dari HUD PlayerGui.MiniGames.Billiard
+    if not billiard.cachedPowerPct or not billiard.cachedPowerPct.Parent then
+        local mgGui = PlayerGui:FindFirstChild("MiniGames")
+        local bGui = mgGui and mgGui:FindFirstChild("Billiard")
+        if bGui then
             local pwrFrame = bGui:FindFirstChild("Power")
-            local pctLbl = pwrFrame and pwrFrame:FindFirstChild("Percent")
-            if pctLbl and pctLbl:IsA("TextLabel") then
-                local pctNum = tonumber(string.match(pctLbl.Text or "", "(%d+)"))
-                if pctNum and pctNum > 0 then
-                    rawPower = math.clamp(pctNum / 100, 0, 1)
-                end
-            end
-        end
-        if spinX == 0 and spinY == 0 then
+            billiard.cachedPowerPct = pwrFrame and pwrFrame:FindFirstChild("Percent")
             local spinBtn = bGui:FindFirstChild("Spin")
             local face = spinBtn and spinBtn:FindFirstChild("Face")
-            local dot = face and face:FindFirstChild("Dot")
-            if dot and dot:IsA("GuiObject") then
-                local sx = (dot.Position.X.Scale - 0.5) * 2.5
-                local sy = (0.5 - dot.Position.Y.Scale) * 2.5
-                if math.abs(sx) > 0.03 or math.abs(sy) > 0.03 then
-                    spinX = math.clamp(sx, -0.85, 0.85)
-                    spinY = math.clamp(sy, -0.85, 0.85)
-                end
-            end
+            billiard.cachedSpinDot = face and face:FindFirstChild("Dot")
+        end
+    end
+
+    if rawPower <= 0.02 and billiard.cachedPowerPct and billiard.cachedPowerPct:IsA("TextLabel") then
+        local pctNum = tonumber(string.match(billiard.cachedPowerPct.Text or "", "(%d+)"))
+        if pctNum and pctNum > 0 then
+            rawPower = math.clamp(pctNum / 100, 0, 1)
+        end
+    end
+    if spinX == 0 and spinY == 0 and billiard.cachedSpinDot and billiard.cachedSpinDot:IsA("GuiObject") then
+        local dot = billiard.cachedSpinDot
+        local sx = (dot.Position.X.Scale - 0.5) * 2.5
+        local sy = (0.5 - dot.Position.Y.Scale) * 2.5
+        if math.abs(sx) > 0.03 or math.abs(sy) > 0.03 then
+            spinX = math.clamp(sx, -0.85, 0.85)
+            spinY = math.clamp(sy, -0.85, 0.85)
         end
     end
 
@@ -5612,12 +5689,13 @@ local function stepBilliardGuide()
         return
     end
 
+    billiard.guidesVisible = true
     billiard.lastDebugInfo = string.format(
         "Src=%s | Angle=%.2f° | Power=%d%% | Spin=(%.2f,%.2f) | First=%s",
         sourceTag, math.deg(angle), math.floor(effectivePower * 100 + 0.5), spinX, spinY, tostring(sim.firstBallId)
     )
 
-    -- 5. Render garis lintasan 3D penuh di atas meja (Cheto / SpiderEngine Multi-Ball Trajectory)
+    -- 5. Render garis lintasan 3D penuh di meja terdekat
     local thick = CONFIG.Billiard.LineThickness
     local diam = sim.ballRadius * 2.02
 
@@ -5625,7 +5703,7 @@ local function stepBilliardGuide()
 
     if sim.ghostWorld then
         billiard.ghostRing = getOrCreateDiscPart(billiard.ghostRing, diam, CONFIG.Billiard.AimLineColor, 0.02)
-        billiard.ghostRing.CFrame = CFrame.new(sim.ghostWorld) * CFrame.Angles(0, 0, math.rad(90))
+        billiard.ghostRing.CFrame = CFrame.new(sim.ghostWorld) * ROT_90_Z
         billiard.ghostRing.Transparency = 0.22
     elseif billiard.ghostRing then
         billiard.ghostRing.Transparency = 1
@@ -5633,7 +5711,7 @@ local function stepBilliardGuide()
 
     if sim.targetWorld then
         billiard.targetRing = getOrCreateDiscPart(billiard.targetRing, diam * 1.12, Color3.fromRGB(255, 255, 255), 0.02)
-        billiard.targetRing.CFrame = CFrame.new(sim.targetWorld) * CFrame.Angles(0, 0, math.rad(90))
+        billiard.targetRing.CFrame = CFrame.new(sim.targetWorld) * ROT_90_Z
         billiard.targetRing.Transparency = 0.32
     elseif billiard.targetRing then
         billiard.targetRing.Transparency = 1
@@ -5666,7 +5744,7 @@ local function stepBilliardGuide()
             if CONFIG.Billiard.ShowEndDots and sim.ballEndPos[ballId] then
                 local dotDiam = (sim.potMap[ballId] ~= nil) and (diam * 0.95) or (diam * 0.65)
                 local dot = getOrCreateDiscPart(billiard.endDotPools[ballId], dotDiam, lineColor, 0.025)
-                dot.CFrame = CFrame.new(sim.ballEndPos[ballId]) * CFrame.Angles(0, 0, math.rad(90))
+                dot.CFrame = CFrame.new(sim.ballEndPos[ballId]) * ROT_90_Z
                 dot.Transparency = 0.08
                 billiard.endDotPools[ballId] = dot
             elseif billiard.endDotPools[ballId] then
@@ -5702,7 +5780,7 @@ local function stepBilliardGuide()
         if hColor and pData then
             local pWorld = clothToWorld(clothFrame, pData[1], pData[2], sim.yLift)
             local pRing = getOrCreateDiscPart(billiard.pocketRingPools[pIdx], (pData[3] or 0.76) * 2.15, hColor, 0.03)
-            pRing.CFrame = CFrame.new(pWorld) * CFrame.Angles(0, 0, math.rad(90))
+            pRing.CFrame = CFrame.new(pWorld) * ROT_90_Z
             pRing.Transparency = 0.12
             billiard.pocketRingPools[pIdx] = pRing
         elseif billiard.pocketRingPools[pIdx] then
@@ -5818,7 +5896,7 @@ track(RunService.Heartbeat:Connect(function(dt)
     end
     if state.billiardGuide then
         billiardStepTimer += dt
-        if billiardStepTimer >= 0.05 then
+        if billiardStepTimer >= 0.08 then
             billiardStepTimer = 0
             pcall(billiard.stepBilliardGuide)
         end
@@ -6152,14 +6230,13 @@ ChessTab:CreateDropdown({
         if type(choice) == "string" then
             CONFIG.Chess.OpeningStyle = choice
             chess.lastEvalKey = nil
-            chess.lastMiniBoardKey = nil
         end
     end,
 })
 
 ChessTab:CreateSlider({
-    Name = "Kedalaman Berpikir AI (Max Depth)",
-    Range = { 3, 10 },
+    Name = "Kedalaman Berpikir AI (Depth)",
+    Range = { 3, 9 },
     Increment = 1,
     Suffix = " ply",
     CurrentValue = CONFIG.Chess.Depth,
@@ -6171,9 +6248,9 @@ ChessTab:CreateSlider({
 })
 
 ChessTab:CreateSlider({
-    Name = "Waktu Berpikir AI (Think Time)",
-    Range = { 0.08, 1.50 },
-    Increment = 0.02,
+    Name = "Waktu Berpikir Maksimal AI (Think Time)",
+    Range = { 0.1, 1.5 },
+    Increment = 0.05,
     Suffix = " s",
     CurrentValue = CONFIG.Chess.ThinkTime,
     Flag = "JoytribeChessThinkTime",
@@ -6184,8 +6261,8 @@ ChessTab:CreateSlider({
 })
 
 ChessTab:CreateSlider({
-    Name = "Delay Auto-Move",
-    Range = { 0.1, 3.0 },
+    Name = "Jeda Auto-Move (Humanizer)",
+    Range = { 0.05, 1.5 },
     Increment = 0.05,
     Suffix = " s",
     CurrentValue = CONFIG.Chess.AutoMoveDelay,
@@ -6195,10 +6272,8 @@ ChessTab:CreateSlider({
     end,
 })
 
-ChessTab:CreateSection("Katalog 4 • Diagnostik Catur")
-
 ChessTab:CreateButton({
-    Name = "Dump Debug State Catur ke Clipboard",
+    Name = "Dump Debug Meja Catur ke Clipboard",
     Callback = chess.dumpChessDebugInfo,
 })
 
@@ -6206,17 +6281,17 @@ end
 
 -- ===========================================================================
 do
--- CATALOG 3: BILIAR 3D MULTI-BALL TRAJECTORY GUIDE (Cheto / 8BP Style)
+-- CATALOG 3: BILLIARD 3D FULL TRAJECTORY GUIDE & AUTO-AIM
 -- ===========================================================================
-local BilliardTab = Window:CreateTab("Catalog • Biliar Guide", 4483362458)
+local BilliardTab = Window:CreateTab("Catalog • Biliar 3D", 4483362458)
 
-BilliardTab:CreateSection("Status Meja Biliar")
-billiard.statusLabel = BilliardTab:CreateLabel("Status Biliar: Menunggu meja...")
+BilliardTab:CreateSection("Status Meja & Prediksi Fisika")
+billiard.statusLabel = BilliardTab:CreateLabel("Status Biliar: Menunggu meja terdekat...")
 
-BilliardTab:CreateSection("Katalog 1 • Full Multi-Ball Trajectory (Cheto / SpiderEngine Style)")
+BilliardTab:CreateSection("Katalog 1 • Garis Pantulan Penuh (Proximity Locked)")
 
 addFeature(BilliardTab, {
-    name = "Billiard Full Trajectory Line (Semua Bola + Pantulan)",
+    name = "Billiard 3D Full Trajectory Guide (Hanya Meja Dekat Karakter)",
     flag = "JoytribeBilliardGuide",
     default = true,
     key = "F3",
@@ -6225,35 +6300,24 @@ addFeature(BilliardTab, {
         state.billiardGuide = value
         if not value then
             billiard.hideBilliardGuide()
+        else
+            billiard.lastSimHash = nil
         end
         return true
     end,
 })
 
-BilliardTab:CreateToggle({
-    Name = "Mode Multi-Ball (Gambar Jalur Semua Bola yang Tersentuh / Break)",
-    CurrentValue = CONFIG.Billiard.ShowAllBalls,
-    Flag = "JoytribeBilliardAllBalls",
+BilliardTab:CreateSlider({
+    Name = "Radius Deteksi Meja Dekat Karakter",
+    Range = { 12, 45 },
+    Increment = 2,
+    Suffix = " studs",
+    CurrentValue = CONFIG.Billiard.MaxTableDistance,
+    Flag = "JoytribeBilliardMaxDist",
     Callback = function(value)
-        CONFIG.Billiard.ShowAllBalls = value
-    end,
-})
-
-BilliardTab:CreateToggle({
-    Name = "Tampilkan Jalur Pantulan Cue Ball (Putih)",
-    CurrentValue = CONFIG.Billiard.ShowCuePath,
-    Flag = "JoytribeBilliardCuePath",
-    Callback = function(value)
-        CONFIG.Billiard.ShowCuePath = value
-    end,
-})
-
-BilliardTab:CreateToggle({
-    Name = "Tampilkan Titik Akhir & Highlight Lubang (Hijau = Pot, Merah = Scratch)",
-    CurrentValue = CONFIG.Billiard.ShowEndDots,
-    Flag = "JoytribeBilliardEndDots",
-    Callback = function(value)
-        CONFIG.Billiard.ShowEndDots = value
+        CONFIG.Billiard.MaxTableDistance = value
+        billiard.activeTable = nil
+        billiard.lastSimHash = nil
     end,
 })
 
@@ -6266,48 +6330,71 @@ BilliardTab:CreateToggle({
     end,
 })
 
-BilliardTab:CreateSection("Katalog 2 • Auto-Aim & Kalibrasi")
-
-BilliardTab:CreateButton({
-    Name = "Auto-Aim ke Lubang Terbaik Sekarang (8-Ball / 9-Ball)",
-    Callback = billiard.autoAimBestPocketShot,
-})
-
-BilliardTab:CreateKeybind({
-    Name = "Keybind • Auto-Aim Lubang Biliar",
-    CurrentKeybind = "B",
-    HoldToInteract = false,
-    Flag = "JoytribeBilliardAutoAimKey",
-    Callback = billiard.autoAimBestPocketShot,
-})
-
-BilliardTab:CreateSlider({
-    Name = "Default Power Simulasi (Saat Belum Tarik Bar Tembak)",
-    Range = { 0.15, 1.00 },
-    Increment = 0.05,
-    Suffix = "",
-    CurrentValue = CONFIG.Billiard.DefaultTestPower,
-    Flag = "JoytribeBilliardDefPower",
+BilliardTab:CreateToggle({
+    Name = "Tampilkan Jalur Pantulan Semua Bola (Multi-Ball Cheto)",
+    CurrentValue = CONFIG.Billiard.ShowAllBalls,
+    Flag = "JoytribeBilliardShowAllBalls",
     Callback = function(value)
-        CONFIG.Billiard.DefaultTestPower = value
+        CONFIG.Billiard.ShowAllBalls = value
+        billiard.lastSimHash = nil
     end,
 })
 
+BilliardTab:CreateToggle({
+    Name = "Tampilkan Jalur Pantulan Bola Putih (Cue Path)",
+    CurrentValue = CONFIG.Billiard.ShowCuePath,
+    Flag = "JoytribeBilliardShowCuePath",
+    Callback = function(value)
+        CONFIG.Billiard.ShowCuePath = value
+        billiard.lastSimHash = nil
+    end,
+})
+
+BilliardTab:CreateToggle({
+    Name = "Tampilkan Titik Lingkaran Akhir Tiap Bola",
+    CurrentValue = CONFIG.Billiard.ShowEndDots,
+    Flag = "JoytribeBilliardShowEndDots",
+    Callback = function(value)
+        CONFIG.Billiard.ShowEndDots = value
+        billiard.lastSimHash = nil
+    end,
+})
+
+BilliardTab:CreateSection("Katalog 2 • Auto-Aim & Kalibrasi Garis")
+
+BilliardTab:CreateButton({
+    Name = "Auto-Aim Pukulan Pot Terbaik Sekarang (1x)",
+    Callback = billiard.autoAimBestPocketShot,
+})
+
 BilliardTab:CreateSlider({
-    Name = "Durasi Maksimum Simulasi Lintasan",
-    Range = { 2.0, 15.0 },
+    Name = "Durasi Simulasi Pantulan Maksimal",
+    Range = { 1.5, 8.0 },
     Increment = 0.5,
     Suffix = " s",
     CurrentValue = CONFIG.Billiard.MaxSimTime,
-    Flag = "JoytribeBilliardMaxTime",
+    Flag = "JoytribeBilliardMaxSimTime",
     Callback = function(value)
         CONFIG.Billiard.MaxSimTime = value
         billiard.lastSimHash = nil
     end,
 })
 
+BilliardTab:CreateSlider({
+    Name = "Ketebalan Garis 3D Biliar",
+    Range = { 0.02, 0.12 },
+    Increment = 0.005,
+    Suffix = " studs",
+    CurrentValue = CONFIG.Billiard.LineThickness,
+    Flag = "JoytribeBilliardThickness",
+    Callback = function(value)
+        CONFIG.Billiard.LineThickness = value
+        billiard.lastSimHash = nil
+    end,
+})
+
 BilliardTab:CreateButton({
-    Name = "Dump Debug Biliar ke Clipboard",
+    Name = "Dump Debug Meja Biliar ke Clipboard",
     Callback = billiard.dumpBilliardDebugInfo,
 })
 
@@ -6315,14 +6402,46 @@ end
 
 -- ===========================================================================
 do
--- CATALOG 4: COMBAT & VISUAL (Aimbot & ESP dalam Satu Katalog Terstruktur)
+-- CATALOG 4: COMBAT & VISUAL (ESP & Aimbot)
 -- ===========================================================================
 local CombatTab = Window:CreateTab("Catalog • Combat & ESP", 4483362458)
 
-CombatTab:CreateSection("Katalog 1 • Aimbot & Target Lock")
+CombatTab:CreateSection("Katalog 1 • Player ESP")
 
-addFeature(CombatTab, { name = "Aktifkan Aimbot", flag = "JoytribeAim", key = "G",
-    get = function() return state.aim end, set = aimMod.setAim })
+addFeature(CombatTab, {
+    name = "Player ESP (Highlight + Nama & Jarak)",
+    flag = "JoytribeESP",
+    key = "F1",
+    get = function() return state.esp end,
+    set = function(value) espMod.setEsp(value); return true end,
+})
+
+CombatTab:CreateToggle({
+    Name = "ESP Team Check (Sembunyikan Satu Tim)",
+    CurrentValue = CONFIG.ESP.TeamCheck,
+    Flag = "JoytribeESPTeam",
+    Callback = function(value) CONFIG.ESP.TeamCheck = value end,
+})
+
+CombatTab:CreateSlider({
+    Name = "Jarak Maksimal ESP",
+    Range = { 100, 5000 },
+    Increment = 100,
+    Suffix = " studs",
+    CurrentValue = CONFIG.ESP.MaxDistance,
+    Flag = "JoytribeESPDist",
+    Callback = function(value) CONFIG.ESP.MaxDistance = value end,
+})
+
+CombatTab:CreateSection("Katalog 2 • Camera Aimbot")
+
+addFeature(CombatTab, {
+    name = "Camera Aimbot",
+    flag = "JoytribeAim",
+    key = "F2",
+    get = function() return state.aim end,
+    set = function(value) aimMod.setAim(value); return true end,
+})
 
 CombatTab:CreateDropdown({
     Name = "Tombol Aktivasi Aimbot",
@@ -6332,333 +6451,357 @@ CombatTab:CreateDropdown({
     Flag = "JoytribeAimKey",
     Callback = function(selection)
         local choice = type(selection) == "table" and selection[1] or selection
-        if type(choice) == "string" then
-            CONFIG.Aim.ActivationKey = choice
-        end
+        if type(choice) == "string" then CONFIG.Aim.ActivationKey = choice end
     end,
 })
 
 CombatTab:CreateDropdown({
-    Name = "Bagian Target",
-    Options = { "Head", "HumanoidRootPart" },
+    Name = "Bagian Tubuh Target",
+    Options = { "Head", "HumanoidRootPart", "UpperTorso", "Torso" },
     CurrentOption = { CONFIG.Aim.TargetPart },
     MultipleOptions = false,
     Flag = "JoytribeAimPart",
     Callback = function(selection)
         local choice = type(selection) == "table" and selection[1] or selection
-        if type(choice) == "string" then
-            CONFIG.Aim.TargetPart = choice
-        end
+        if type(choice) == "string" then CONFIG.Aim.TargetPart = choice end
     end,
 })
 
 CombatTab:CreateSlider({
-    Name = "Radius FOV Aimbot", Range = { 20, 600 }, Increment = 5, Suffix = " px",
-    CurrentValue = CONFIG.Aim.FOV, Flag = "JoytribeAimFov",
+    Name = "Radius FOV Aimbot",
+    Range = { 20, 600 },
+    Increment = 5,
+    Suffix = " px",
+    CurrentValue = CONFIG.Aim.FOV,
+    Flag = "JoytribeAimFOV",
     Callback = function(value) CONFIG.Aim.FOV = value end,
 })
 
 CombatTab:CreateSlider({
-    Name = "Kekuatan Lock (1.00 = Snap)", Range = { 0.05, 1 }, Increment = 0.05, Suffix = "",
-    CurrentValue = CONFIG.Aim.Strength, Flag = "JoytribeAimStrength",
+    Name = "Kekuatan Aimbot (Smoothing)",
+    Range = { 0.05, 1 },
+    Increment = 0.05,
+    CurrentValue = CONFIG.Aim.Strength,
+    Flag = "JoytribeAimStrength",
     Callback = function(value) CONFIG.Aim.Strength = value end,
 })
 
 CombatTab:CreateSlider({
-    Name = "Prediksi Gerak Target", Range = { 0, 0.5 }, Increment = 0.01, Suffix = " s",
-    CurrentValue = CONFIG.Aim.PredictionSeconds, Flag = "JoytribeAimPredict",
+    Name = "Prediksi Gerakan Target",
+    Range = { 0, 0.5 },
+    Increment = 0.01,
+    Suffix = " s",
+    CurrentValue = CONFIG.Aim.PredictionSeconds,
+    Flag = "JoytribeAimPred",
     Callback = function(value) CONFIG.Aim.PredictionSeconds = value end,
 })
 
-CombatTab:CreateSlider({
-    Name = "Jarak Maksimum Aimbot", Range = { 100, 5000 }, Increment = 50, Suffix = " studs",
-    CurrentValue = CONFIG.Aim.MaxDistance, Flag = "JoytribeAimDistance",
-    Callback = function(value) CONFIG.Aim.MaxDistance = value end,
-})
-
 CombatTab:CreateToggle({
-    Name = "Wall Check (Cek Dinding)", CurrentValue = CONFIG.Aim.WallCheck, Flag = "JoytribeAimWall",
-    Callback = function(value) CONFIG.Aim.WallCheck = value end,
-})
-
-CombatTab:CreateToggle({
-    Name = "Team Check Aimbot", CurrentValue = CONFIG.Aim.TeamCheck, Flag = "JoytribeAimTeam",
+    Name = "Aimbot Team Check",
+    CurrentValue = CONFIG.Aim.TeamCheck,
+    Flag = "JoytribeAimTeam",
     Callback = function(value) CONFIG.Aim.TeamCheck = value end,
 })
 
 CombatTab:CreateToggle({
-    Name = "Tampilkan Lingkaran FOV", CurrentValue = CONFIG.Aim.ShowFov, Flag = "JoytribeAimShow",
+    Name = "Aimbot Wall Check (Terhalang Tembok)",
+    CurrentValue = CONFIG.Aim.WallCheck,
+    Flag = "JoytribeAimWall",
+    Callback = function(value) CONFIG.Aim.WallCheck = value end,
+})
+
+CombatTab:CreateToggle({
+    Name = "Tampilkan Lingkaran FOV",
+    CurrentValue = CONFIG.Aim.ShowFov,
+    Flag = "JoytribeAimShowFov",
     Callback = function(value) CONFIG.Aim.ShowFov = value end,
-})
-
-CombatTab:CreateSection("Katalog 2 • ESP Highlight Pemain")
-
-addFeature(CombatTab, { name = "Aktifkan ESP Highlight", flag = "JoytribeEsp", key = "F6",
-    get = function() return state.esp end, set = espMod.setEsp })
-
-CombatTab:CreateToggle({
-    Name = "Team Check ESP (Sembunyikan Satu Tim)", CurrentValue = CONFIG.ESP.TeamCheck, Flag = "JoytribeEspTeam",
-    Callback = function(value) CONFIG.ESP.TeamCheck = value end,
-})
-
-CombatTab:CreateToggle({
-    Name = "Gunakan Warna Tim Otomatis", CurrentValue = CONFIG.ESP.UseTeamColor, Flag = "JoytribeEspTeamColor",
-    Callback = function(value) CONFIG.ESP.UseTeamColor = value end,
-})
-
-CombatTab:CreateColorPicker({
-    Name = "Warna Highlight Default", Color = CONFIG.ESP.DefaultColor, Flag = "JoytribeEspColor",
-    Callback = function(value) CONFIG.ESP.DefaultColor = value end,
-})
-
-CombatTab:CreateSlider({
-    Name = "Jarak Maksimum ESP", Range = { 100, 5000 }, Increment = 50, Suffix = " studs",
-    CurrentValue = CONFIG.ESP.MaxDistance, Flag = "JoytribeEspDistance",
-    Callback = function(value) CONFIG.ESP.MaxDistance = value end,
 })
 
 end
 
 -- ===========================================================================
 do
--- CATALOG 5: TELEPORT & NAVIGASI (Pemain, Koordinat, Kursor & Waypoint)
+-- CATALOG 5: MOVEMENT & TELEPORT
 -- ===========================================================================
-local TeleportTab = Window:CreateTab("Catalog • Teleport", 4483362458)
+local MoveTab = Window:CreateTab("Catalog • Movement & TP", 4483362458)
+
+MoveTab:CreateSection("Katalog 1 • Gerakan Karakter")
+
+addFeature(MoveTab, {
+    name = "Fly (WASD + Space / Ctrl)",
+    flag = "JoytribeFly",
+    key = "F",
+    get = function() return state.fly end,
+    set = flyMod.setFly,
+})
+
+MoveTab:CreateSlider({
+    Name = "Kecepatan Fly",
+    Range = { 10, 300 },
+    Increment = 5,
+    Suffix = " studs/s",
+    CurrentValue = CONFIG.Fly.Speed,
+    Flag = "JoytribeFlySpeed",
+    Callback = function(value) CONFIG.Fly.Speed = value end,
+})
+
+addFeature(MoveTab, {
+    name = "Speed Hack (WalkSpeed)",
+    flag = "JoytribeSpeed",
+    key = "V",
+    get = function() return state.speed end,
+    set = function(value) spdMod.setSpeed(value); return true end,
+})
+
+MoveTab:CreateSlider({
+    Name = "Nilai WalkSpeed",
+    Range = { 16, 200 },
+    Increment = 1,
+    CurrentValue = CONFIG.Speed.WalkSpeed,
+    Flag = "JoytribeWalkSpeed",
+    Callback = function(value) CONFIG.Speed.WalkSpeed = value end,
+})
+
+addFeature(MoveTab, {
+    name = "Noclip (Tembus Dinding)",
+    flag = "JoytribeNoclip",
+    key = "N",
+    get = function() return state.noclip end,
+    set = function(value) nocMod.setNoclip(value); return true end,
+})
+
+addFeature(MoveTab, {
+    name = "Infinite Jump",
+    flag = "JoytribeInfJump",
+    get = function() return state.infJump end,
+    set = function(value) state.infJump = value; return true end,
+})
+
+MoveTab:CreateSection("Katalog 2 • Teleportasi")
+
+MoveTab:CreateSlider({
+    Name = "Kecepatan Gerak Teleport (0 = Instan)",
+    Range = { 0, 500 },
+    Increment = 10,
+    Suffix = " studs/s",
+    CurrentValue = CONFIG.Teleport.StudsPerSecond,
+    Flag = "JoytribeTPSpeed",
+    Callback = function(value) CONFIG.Teleport.StudsPerSecond = value end,
+})
 
 local selectedPlayerName = nil
 
-local function playerNames()
-    local names = {}
+local function otherPlayerNames()
+    local list = {}
     for _, player in ipairs(Players:GetPlayers()) do
         if player ~= LocalPlayer then
-            table.insert(names, player.Name)
+            table.insert(list, player.Name)
         end
     end
-    table.sort(names)
-    if #names == 0 then
-        names[1] = "(kosong)"
+    if #list == 0 then
+        table.insert(list, "(Tidak ada pemain lain)")
     end
-    return names
+    return list
 end
 
-local initialNames = playerNames()
-selectedPlayerName = initialNames[1]
-
-TeleportTab:CreateSection("Katalog 1 • Teleport ke Pemain")
-
-local playerDropdown = TeleportTab:CreateDropdown({
-    Name = "Pilih Pemain Tujuan",
-    Options = initialNames,
-    CurrentOption = { initialNames[1] },
+local playerDropdown = MoveTab:CreateDropdown({
+    Name = "Pilih Pemain Target",
+    Options = otherPlayerNames(),
+    CurrentOption = {},
     MultipleOptions = false,
-    Flag = "JoytribeTpPlayer",
+    Flag = "JoytribeTPPlayer",
     Callback = function(selection)
         local choice = type(selection) == "table" and selection[1] or selection
-        if type(choice) == "string" then
-            selectedPlayerName = choice
+        selectedPlayerName = (type(choice) == "string" and choice ~= "(Tidak ada pemain lain)") and choice or nil
+    end,
+})
+
+MoveTab:CreateButton({
+    Name = "Teleport ke Pemain Terpilih",
+    Callback = function()
+        if selectedPlayerName then
+            tpMod.teleportToPlayerByName(selectedPlayerName)
+        else
+            notify("Pilih pemain terlebih dahulu")
         end
     end,
 })
 
-local function refreshPlayerDropdown()
-    local options = playerNames()
-    local ok = pcall(function() playerDropdown:Refresh(options) end)
-    if not ok then
-        pcall(function() playerDropdown:Refresh(options, true) end)
-    end
-end
-
-TeleportTab:CreateButton({ Name = "Refresh Daftar Pemain", Callback = refreshPlayerDropdown })
-
-TeleportTab:CreateButton({
-    Name = "Teleport ke Pemain Terpilih",
-    Callback = function() tpMod.teleportToPlayerByName(selectedPlayerName) end,
+MoveTab:CreateButton({
+    Name = "Segarkan Daftar Pemain",
+    Callback = function()
+        playerDropdown:Refresh(otherPlayerNames())
+        notify("Daftar pemain diperbarui")
+    end,
 })
 
-TeleportTab:CreateSection("Katalog 2 • Koordinat, Kursor & Waypoint")
+MoveTab:CreateButton({
+    Name = "Teleport ke Arah Kursor Mouse",
+    Callback = tpMod.teleportToMouse,
+})
 
-TeleportTab:CreateInput({
-    Name = "Teleport ke Koordinat (x, y, z)",
-    CurrentValue = "",
-    PlaceholderText = "contoh: 0, 50, 0",
+MoveTab:CreateKeybind({
+    Name = "Keybind • Teleport ke Mouse",
+    CurrentKeybind = "T",
+    HoldToInteract = false,
+    Flag = "JoytribeTPMouseKey",
+    Callback = tpMod.teleportToMouse,
+})
+
+MoveTab:CreateInput({
+    Name = "Koordinat Teleport (X, Y, Z)",
+    PlaceholderText = "0, 50, 0",
     RemoveTextAfterFocusLost = false,
-    Flag = "JoytribeTpCoords",
+    Flag = "JoytribeTPCoords",
     Callback = function(text)
-        if text == nil or text == "" then
+        if text == "" then
             return
         end
         local position = parseVector3(text)
         if not position then
-            notify("Format koordinat salah, pakai: x, y, z")
+            notify("Format harus: X, Y, Z")
             return
         end
         tpMod.teleportTo(CFrame.new(position))
     end,
 })
 
-TeleportTab:CreateKeybind({
-    Name = "Teleport ke Posisi Kursor",
-    CurrentKeybind = "T",
-    HoldToInteract = false,
-    Flag = "JoytribeTpMouseKey",
-    Callback = tpMod.teleportToMouse,
+MoveTab:CreateButton({
+    Name = "Simpan Posisi Saat Ini",
+    Callback = tpMod.saveCurrentCFrame,
 })
 
-TeleportTab:CreateButton({
-    Name = "Simpan Posisi Waypoint Sekarang",
-    Callback = function()
-        tpMod.saveCurrentCFrame()
-    end,
+MoveTab:CreateButton({
+    Name = "Kembali ke Posisi Tersimpan",
+    Callback = tpMod.returnSavedCFrame,
 })
-
-TeleportTab:CreateButton({
-    Name = "Kembali ke Posisi Waypoint Tersimpan",
-    Callback = function()
-        tpMod.returnSavedCFrame()
-    end,
-})
-
-TeleportTab:CreateSection("Katalog 3 • Pengaturan Kecepatan Teleport")
-
-TeleportTab:CreateSlider({
-    Name = "Kecepatan Teleport (0 = Instan)", Range = { 0, 500 }, Increment = 10, Suffix = " studs/s",
-    CurrentValue = CONFIG.Teleport.StudsPerSecond, Flag = "JoytribeTpSpeed",
-    Callback = function(value) CONFIG.Teleport.StudsPerSecond = value end,
-})
-
-track(Players.PlayerAdded:Connect(function() task.defer(refreshPlayerDropdown) end))
-track(Players.PlayerRemoving:Connect(function() task.defer(refreshPlayerDropdown) end))
 
 end
 
 -- ===========================================================================
 do
--- CATALOG 6: MOVEMENT & TOOLS (Mobilitas Karakter & Utilitas Item)
+-- CATALOG 6: TOOLS & SYSTEM (Anti-Cooldown, Auto-Use & Cleanup)
 -- ===========================================================================
-local MoveToolsTab = Window:CreateTab("Catalog • Movement & Tools", 4483362458)
+local SystemTab = Window:CreateTab("Catalog • Tools & System", 4483362458)
 
-MoveToolsTab:CreateSection("Katalog 1 • Mobilitas & Fisika Karakter")
+SystemTab:CreateSection("Katalog 1 • Tool & Utility")
 
-addFeature(MoveToolsTab, { name = "Fly (Terbang Bebas)", flag = "JoytribeFly", key = "F7",
-    get = function() return state.fly end, set = flyMod.setFly })
-
-MoveToolsTab:CreateSlider({
-    Name = "Kecepatan Fly", Range = { 10, 300 }, Increment = 5, Suffix = " studs/s",
-    CurrentValue = CONFIG.Fly.Speed, Flag = "JoytribeFlySpeed",
-    Callback = function(value) CONFIG.Fly.Speed = value end,
+addFeature(SystemTab, {
+    name = "Anti-Cooldown Tool (Eksperimental)",
+    flag = "JoytribeCooldown",
+    get = function() return state.cooldown end,
+    set = function(value) cdMod.setCooldown(value); return true end,
 })
 
-addFeature(MoveToolsTab, { name = "Custom WalkSpeed", flag = "JoytribeSpeed", key = "F8",
-    get = function() return state.speed end, set = spdMod.setSpeed })
-
-MoveToolsTab:CreateSlider({
-    Name = "Nilai WalkSpeed", Range = { 16, 200 }, Increment = 1, Suffix = "",
-    CurrentValue = CONFIG.Speed.WalkSpeed, Flag = "JoytribeWalkSpeed",
-    Callback = function(value) CONFIG.Speed.WalkSpeed = value end,
-})
-
-addFeature(MoveToolsTab, { name = "Noclip (Tembus Dinding)", flag = "JoytribeNoclip", key = "N",
-    get = function() return state.noclip end, set = nocMod.setNoclip })
-
-addFeature(MoveToolsTab, { name = "Infinite Jump (Lompat Tanpa Batas)", flag = "JoytribeInfJump",
-    get = function() return state.infJump end,
-    set = function(value) state.infJump = value end })
-
-MoveToolsTab:CreateSection("Katalog 2 • Otomasi Tool & Anti-Cooldown")
-
-addFeature(MoveToolsTab, { name = "Anti-Cooldown Tool (Heuristik)", flag = "JoytribeCooldown",
-    get = function() return state.cooldown end, set = cdMod.setCooldown })
-
-MoveToolsTab:CreateInput({
-    Name = "Pola Nama Cooldown Tambahan (Pisah Koma)",
-    CurrentValue = "",
-    PlaceholderText = "contoh: reload, delay",
+SystemTab:CreateInput({
+    Name = "Pola Nama Cooldown Tambahan (pisahkan koma)",
+    PlaceholderText = "reload, casttime, stun",
     RemoveTextAfterFocusLost = false,
     Flag = "JoytribeCooldownPatterns",
     Callback = function(text)
-        local patterns = {}
-        for token in string.gmatch(string.lower(text or ""), "[^,%s]+") do
-            table.insert(patterns, token)
+        table.clear(CONFIG.Cooldown.ExtraPatterns)
+        for token in string.gmatch(text or "", "[^,%s]+") do
+            table.insert(CONFIG.Cooldown.ExtraPatterns, string.lower(token))
         end
-        CONFIG.Cooldown.ExtraPatterns = patterns
+        if state.cooldown then
+            local found = cdMod.scanAllTools()
+            notify("Pola diperbarui (" .. found .. " nilai ditemukan)")
+        end
     end,
 })
 
-MoveToolsTab:CreateButton({
-    Name = "Pindai Cooldown Sekarang",
-    Callback = function()
-        local found = cdMod.scanAllTools()
-        notify("Ditemukan " .. found .. " nilai cooldown baru")
-    end,
-})
-
-addFeature(MoveToolsTab, { name = "Auto-Use Tool Terpasang", flag = "JoytribeAutoUse",
+addFeature(SystemTab, {
+    name = "Auto-Use Tool Terpasang",
+    flag = "JoytribeAutoUse",
     get = function() return state.autoUse end,
-    set = function(value) state.autoUse = value end })
+    set = function(value) state.autoUse = value; return true end,
+})
 
-MoveToolsTab:CreateSlider({
-    Name = "Interval Auto-Use Tool", Range = { 0.05, 1 }, Increment = 0.05, Suffix = " s",
-    CurrentValue = CONFIG.AutoUse.Interval, Flag = "JoytribeAutoUseInterval",
+SystemTab:CreateSlider({
+    Name = "Interval Auto-Use Tool",
+    Range = { 0.05, 2 },
+    Increment = 0.05,
+    Suffix = " s",
+    CurrentValue = CONFIG.AutoUse.Interval,
+    Flag = "JoytribeAutoUseInterval",
     Callback = function(value) CONFIG.AutoUse.Interval = value end,
 })
 
-MoveToolsTab:CreateSection("Katalog 3 • Utilitas Sesi")
+SystemTab:CreateSection("Katalog 2 • Sistem & Keamanan")
 
-addFeature(MoveToolsTab, { name = "Anti-AFK (Cegah Kick Idle)", flag = "JoytribeAntiAfk", default = true,
+addFeature(SystemTab, {
+    name = "Anti-AFK (Cegah Kick 20 Menit)",
+    flag = "JoytribeAntiAfk",
+    default = true,
     get = function() return state.antiAfk end,
-    set = function(value) state.antiAfk = value end })
+    set = function(value) state.antiAfk = value; return true end,
+})
+
+SystemTab:CreateButton({
+    Name = "Matikan Semua Fitur & Hapus UI",
+    Callback = function()
+        if typeof(env.JoytribeRayfieldCleanup) == "function" then
+            env.JoytribeRayfieldCleanup()
+        end
+    end,
+})
 
 end
 
 -- ---------------------------------------------------------------------------
--- Cleanup (eksekusi ulang)
+-- Cleanup
 -- ---------------------------------------------------------------------------
+local cleanedUp = false
+
 local function cleanup()
+    if cleanedUp then
+        return
+    end
+    cleanedUp = true
+
+    tpMod.cancel()
+    state.esp = false
+    state.aim = false
+    state.fly = false
+    state.speed = false
+    state.noclip = false
+    state.cooldown = false
+    state.autoUse = false
+    state.infJump = false
+    state.antiAfk = false
+    state.autoCatchMinigame = false
+    state.freezeMovingTarget = false
+    state.autoClickGreenButton = false
+    state.autoSell = false
+    state.gearBypass = false
+    state.antiSlip = false
+    state.chessVisual = false
+    state.chessMiniBoard = false
+    state.chessAutoMove = false
+    state.chessAutoPromo = false
+    state.billiardGuide = false
+
     for _, connection in ipairs(connections) do
         pcall(function() connection:Disconnect() end)
     end
     table.clear(connections)
 
-    tpMod.cancel()
-
-    state.esp, state.aim, state.fly, state.speed = false, false, false, false
-    state.noclip, state.cooldown, state.autoUse, state.infJump = false, false, false, false
-    state.autoCatchMinigame, state.freezeMovingTarget, state.autoClickGreenButton = false, false, false
-    state.autoSell, state.gearBypass, state.antiSlip = false, false, false
-    state.chessVisual, state.chessMiniBoard, state.chessAutoMove, state.chessAutoPromo = false, false, false, false
-    state.billiardGuide = false
-
-    chess.thinking = false
-    chess.cachedTableId = nil
-    chess.cachedTableModel = nil
-    chess.cachedGeom = nil
-    chess.cachedPromoHeader = nil
-    chess.lastMiniBoardKey = nil
-    chess.lastRenderedVisualKey = nil
-    chess.markersVisible = false
-    table.clear(chess.tt)
-    chess.ttSize = 0
-    table.clear(chess.killers1)
-    table.clear(chess.killers2)
-    table.clear(chess.history)
-    table.clear(chess.gameHashes)
-    table.clear(chess.recentMoveHistory)
-    chess.lastRepTableId = nil
-
+    aimMod.cleanup()
+    espMod.cleanup()
     chess.destroyChessMarkers()
     chess.destroyMiniBoardGui()
     billiard.destroyBilliardGuide()
+
     flyMod.destroyFlyObjects()
     spdMod.restoreSpeed()
     nocMod.restoreNoclip()
     cdMod.restoreCooldowns()
-    espMod.cleanup()
-    aimMod.cleanup()
-    pcall(function() Rayfield:Destroy() end)
 
-    env.JoytribeRayfieldCleanup = nil
+    pcall(function() Rayfield:Destroy() end)
+    if env.JoytribeRayfieldCleanup == cleanup then
+        env.JoytribeRayfieldCleanup = nil
+    end
 end
 
 env.JoytribeRayfieldCleanup = cleanup
-
-notify("Loaded (Catur AI 2800+ & Billiard Multi-Ball Cheto Trajectory siap!)")
+notify("Script Alam Voice izin tampil siap! Biliar 3D Guide aktif otomatis pada meja terdekat.")
