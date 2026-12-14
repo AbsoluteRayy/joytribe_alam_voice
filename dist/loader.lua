@@ -80,16 +80,16 @@ local CONFIG = {
         LineColor = Color3.fromRGB(0, 235, 255),
     },
     Billiard = {
-        MaxTableDistance = 8,              -- radius ketat deteksi tepi kain meja biliar terdekat (anti bocor meja sebelah)
-        MaxSimTime = 3.6,                  -- durasi simulasi penuh saat stik diam (detik)
-        DragSimTime = 1.15,                -- durasi simulasi ringan saat stik digeser cepat (menjaga FPS tetap tinggi)
-        DragSimInterval = 0.04,            -- interval simulasi saat drag (~25Hz, mulus tanpa stutter)
+        MaxTableDistance = 28,             -- radius deteksi tepi/pusat meja biliar terdekat (studs)
+        MaxSimTime = 3.8,                  -- durasi simulasi penuh saat stik diam (detik)
+        DragSimTime = 1.45,                -- durasi simulasi hemat CPU saat stik digeser cepat (break-shot 15 bola)
+        DragSimInterval = 0.033,           -- interval simulasi maksimal saat drag (~30Hz, menjaga 60+ FPS stabil)
         SampleStep = 0.075,                -- resolusi waktu kurva melengkung (aktif hanya jika ada spin)
         HideDefaultGuide = true,           -- sembunyikan garis strip pendek bawaan agar garis penuh terlihat jelas
         ShowAllBalls = true,               -- tampilkan jalur pantulan SEMUA bola yang bergerak
         ShowCuePath = true,                -- tampilkan jalur pantulan bola putih setelah tabrakan
         ShowEndDots = true,                -- tampilkan lingkaran titik akhir di ujung lintasan tiap bola
-        MaxTrackedBalls = 6,               -- maksimal bola pantulan sekunder yang dirender saat diam
+        MaxTrackedBalls = 8,               -- maksimal bola pantulan sekunder yang dirender (0 = semua)
         LineThickness = 0.048,
         AimLineColor = Color3.fromRGB(255, 255, 255),
         CuePathColor = Color3.fromRGB(245, 243, 235),
@@ -97,6 +97,7 @@ local CONFIG = {
         ScratchColor = Color3.fromRGB(255, 50, 50),
         DefaultTestPower = 0.75,
     },
+}
 }
 
 local AIM_KEYS = {
@@ -243,7 +244,7 @@ espRoot.Parent = getGuiParent()
 local espObjects = {}
 local espCandidates = {}
 local espVisibleSet = {}
-espMod.accumulator = 0
+local espAccumulator = 0
 
 local function createEspObjects(player)
     local highlight = Instance.new("Highlight")
@@ -372,7 +373,7 @@ local function setEsp(enabled)
     if not enabled then
         hideAllEsp()
     else
-        espMod.accumulator = CONFIG.ESP.UpdateInterval
+        espAccumulator = CONFIG.ESP.UpdateInterval
     end
 end
 
@@ -4857,14 +4858,17 @@ billiard = {
     lastSimHash = nil,
     cachedSim = nil,
     lastDebugInfo = "Belum ada data meja",
-    -- Cache daftar meja di Workspace
+    -- Cache daftar meja di Workspace & Trigger Lock (SeatPrompt + UI Confirmation + MiniGames.Billiard)
     cachedTables = nil,
     lastTablesCacheAt = 0,
+    pendingTable = nil,
+    lockedTable = nil,
     activeTable = nil,
     activeView = nil,
     activeCloth = nil,
     lastTableScan = 0,
     lastDetectMode = "None",
+    triggerHooksInstalled = false,
     -- Cache UI & BilliardView
     cachedPowerPct = nil,
     cachedSpinDot = nil,
@@ -5028,7 +5032,7 @@ local function flushBulkMove()
         billiard.bulkParts[i] = nil
         billiard.bulkCFrames[i] = nil
     end
-    Workspace:BulkMoveTo(billiard.bulkParts, billiard.bulkCFrames, Enum.BulkMoveMode.FireNone)
+    Workspace:BulkMoveTo(billiard.bulkParts, billiard.bulkCFrames, Enum.BulkMoveMode.FireCFrameChanged)
     billiard.bulkCount = 0
 end
 
@@ -5190,12 +5194,12 @@ local function renderPolyline3D(pool, points, color, thickness)
     hidePoolFrom(pool, used + 1)
 end
 
--- Hitung jarak titik ke permukaan kotak oriented meja (Cloth OBB) secara presisi
+-- Hitung jarak titik ke kotak oriented meja (Cloth OBB) agar berdiri di ujung/samping meja tetap akurat
 local function distanceToClothSurface(cloth, worldPos)
     local localPos = cloth.CFrame:PointToObjectSpace(worldPos)
-    local halfX = cloth.Size.X * 0.5 + 0.6
-    local halfY = cloth.Size.Y * 0.5 + 3.5
-    local halfZ = cloth.Size.Z * 0.5 + 0.6
+    local halfX = cloth.Size.X * 0.5 + 1.5
+    local halfY = cloth.Size.Y * 0.5 + 4.0
+    local halfZ = cloth.Size.Z * 0.5 + 1.5
     local dx = math.max(0, math.abs(localPos.X) - halfX)
     local dy = math.max(0, math.abs(localPos.Y) - halfY)
     local dz = math.max(0, math.abs(localPos.Z) - halfZ)
@@ -5277,47 +5281,111 @@ local function getAllBilliardTables(forceRefresh)
     return list
 end
 
--- Cek apakah BilliardView memiliki Cue/Guide yang benar-benar terlihat/aktif
+-- Cek apakah sebuah BilliardView sedang aktif dipakai oleh pemain lokal (ada Cue atau Guide lokal / Aim aktif)
 local function isLocalActiveView(bView)
     if not bView or not bView.Parent then
         return false
     end
     local cue = bView:FindFirstChild("Cue")
     if cue and cue.Parent then
-        if cue:IsA("BasePart") then
-            if cue.Transparency < 0.98 then return true end
-        else
-            for _, p in ipairs(cue:GetDescendants()) do
-                if p:IsA("BasePart") and p.Transparency < 0.98 then
-                    return true
-                end
-            end
-        end
+        return true
     end
     local guide = bView:FindFirstChild("Guide")
     if guide and guide.Parent then
-        local ghost = guide:FindFirstChild("Ghost")
-        if ghost and ghost:IsA("BasePart") and ghost.Transparency < 0.98 then
-            return true
-        end
+        return true
     end
     return false
 end
 
--- Helper skor kedekatan kamera/karakter terhadap sebuah meja (semakin kecil semakin dekat)
-local function getTableReferenceDistance(cloth, playerPos, cam)
-    local dPlayer = playerPos and distanceToClothSurface(cloth, playerPos) or math.huge
-    local dCam = math.huge
-    if cam then
-        local focusDist = distanceToClothSurface(cloth, cam.Focus.Position)
-        local camDist = distanceToClothSurface(cloth, cam.CFrame.Position)
-        dCam = math.min(focusDist, camDist)
+-- Hook SeatPrompt (Table1..4/Seats/Spot1..2/SeatPrompt), pop-up Confirmation, dan UI MiniGames.Billiard
+local function ensureBilliardTriggerHooks()
+    if billiard.triggerHooksInstalled then
+        return
     end
-    return dPlayer, dCam
+    billiard.triggerHooksInstalled = true
+
+    local function bindTablePrompts(tbl)
+        if not tbl or not tbl:IsA("Model") then
+            return
+        end
+        local seats = tbl:FindFirstChild("Seats")
+        if not seats then
+            return
+        end
+        for _, spot in ipairs(seats:GetChildren()) do
+            local prompt = spot:FindFirstChild("SeatPrompt")
+            if prompt and prompt:IsA("ProximityPrompt") then
+                track(prompt.Triggered:Connect(function(plr)
+                    if plr == LocalPlayer then
+                        billiard.pendingTable = tbl
+                        billiard.lockedTable = tbl
+                        billiard.activeTable = nil
+                        billiard.activeView = nil
+                        billiard.activeCloth = nil
+                        billiard.lastSimHash = nil
+                    end
+                end))
+            end
+        end
+    end
+
+    local activities = Workspace:FindFirstChild("Activities")
+    local mini = activities and activities:FindFirstChild("MiniGames")
+    local billiardRoot = mini and mini:FindFirstChild("Billiard")
+    if billiardRoot then
+        for _, tbl in ipairs(billiardRoot:GetChildren()) do
+            bindTablePrompts(tbl)
+        end
+        track(billiardRoot.ChildAdded:Connect(bindTablePrompts))
+    end
+
+    local overlays = PlayerGui:FindFirstChild("Overlays")
+    local confirmFrame = overlays and overlays:FindFirstChild("Confirmation")
+    if confirmFrame then
+        for _, btnName in ipairs({ "Confirm", "Cancel" }) do
+            local btn = confirmFrame:FindFirstChild(btnName)
+            if btn and btn:IsA("GuiButton") then
+                track(btn.MouseButton1Click:Connect(function()
+                    local txt = string.upper(btn.Text or "")
+                    if string.find(txt, "LATIHAN", 1, true) or string.find(txt, "TUNGGU", 1, true) then
+                        if billiard.pendingTable and billiard.pendingTable.Parent then
+                            billiard.lockedTable = billiard.pendingTable
+                            billiard.activeTable = nil
+                            billiard.activeView = nil
+                            billiard.activeCloth = nil
+                            billiard.lastSimHash = nil
+                        end
+                    end
+                end))
+            end
+        end
+    end
+
+    local mgGui = PlayerGui:FindFirstChild("MiniGames")
+    local bGui = mgGui and mgGui:FindFirstChild("Billiard")
+    if bGui and bGui:IsA("GuiObject") then
+        track(bGui:GetPropertyChangedSignal("Visible"):Connect(function()
+            if bGui.Visible then
+                if not billiard.lockedTable and billiard.pendingTable and billiard.pendingTable.Parent then
+                    billiard.lockedTable = billiard.pendingTable
+                end
+                billiard.lastSimHash = nil
+            else
+                billiard.lockedTable = nil
+                billiard.activeTable = nil
+                billiard.activeView = nil
+                billiard.activeCloth = nil
+                billiard.cachedViewRef = nil
+                billiard.lastSimHash = nil
+            end
+        end))
+    end
 end
 
--- Deteksi meja biliar secara multi-sumber dengan penguncian ketat ke meja pemain lokal (anti bocor meja tetangga)
+-- Deteksi meja biliar secara multi-sumber: prioritas utama Trigger-Locked (SeatPrompt + UI State), lalu fallback TableId/ActiveView/Camera/Proximity
 local function findNearbyBilliardTableAndView()
+    ensureBilliardTriggerHooks()
+
     local ctrl = billiard.controller
     local st = (ctrl and type(ctrl._myState) == "function") and ctrl:_myState() or nil
     local ctrlTableId = (st and (st.tableId or st.TableId or st.id))
@@ -5333,8 +5401,24 @@ local function findNearbyBilliardTableAndView()
 
     local mgGui = PlayerGui:FindFirstChild("MiniGames")
     local bGui = mgGui and mgGui:FindFirstChild("Billiard")
-    local isBilliardUiOpen = (bGui and bGui.Enabled ~= false)
+    local isBilliardUiOpen = (bGui and bGui.Visible == true)
         or (ctrl and type(ctrl._aim) == "table" and ctrl._aim.angle ~= nil)
+
+    -- Prioritas 0: Meja yang dikunci langsung oleh trigger SeatPrompt / tombol Latihan-Tunggu Lawan saat pertandingan aktif
+    if billiard.lockedTable and billiard.lockedTable.Parent then
+        local lView = billiard.lockedTable:FindFirstChild("BilliardView") or billiard.lockedTable:FindFirstChild("BilliardView", true)
+        local lCloth = billiard.lockedTable:FindFirstChild("Cloth") or billiard.lockedTable:FindFirstChild("Cloth", true)
+        if lView and lCloth and lCloth:IsA("BasePart") then
+            local dPlayer = playerPos and distanceToClothSurface(lCloth, playerPos) or math.huge
+            if isBilliardUiOpen or isLocalActiveView(lView) or dPlayer <= (maxEdgeDist + 4) then
+                billiard.activeTable = billiard.lockedTable
+                billiard.activeView = lView
+                billiard.activeCloth = lCloth
+                billiard.lastDetectMode = "TriggerLock"
+                return billiard.lockedTable, lView, lCloth
+            end
+        end
+    end
 
     -- Cek validitas cache meja aktif terlebih dahulu (fast-path O(1))
     if billiard.activeTable and billiard.activeTable.Parent
@@ -5551,7 +5635,7 @@ local function simulateFullTrajectory(layout, clothFrame, cueX, cueY, angle, pow
 
     local dirX = math.cos(angle)
     local dirY = math.sin(angle)
-    local pwr = math.clamp(power or CONFIG.Billiard.DefaultTestPower, 0.01, 1)
+    local pwr = math.clamp(power or CONFIG.Billiard.DefaultTestPower, 0.02, 1)
 
     local pred = nil
     if type(phys.Predict) == "function" then
@@ -6032,12 +6116,10 @@ local function stepBilliardGuide()
         end
     end
 
-    local hasExplicitPower = (rawPower >= 0.01)
-    if billiard.cachedPowerPct and billiard.cachedPowerPct:IsA("TextLabel") then
+    if rawPower <= 0.02 and billiard.cachedPowerPct and billiard.cachedPowerPct:IsA("TextLabel") then
         local pctNum = tonumber(string.match(billiard.cachedPowerPct.Text or "", "(%d+)"))
-        if pctNum and pctNum >= 1 and (not hasExplicitPower or sourceTag == "3DCue" or sourceTag == "Ghost") then
-            rawPower = math.clamp(pctNum / 100, 0.01, 1)
-            hasExplicitPower = true
+        if pctNum and pctNum > 0 then
+            rawPower = math.clamp(pctNum / 100, 0, 1)
         end
     end
     if spinX == 0 and spinY == 0 and billiard.cachedSpinDot and billiard.cachedSpinDot:IsA("GuiObject") then
@@ -6050,21 +6132,21 @@ local function stepBilliardGuide()
         end
     end
 
-    local effectivePower = hasExplicitPower and math.clamp(rawPower, 0.01, 1) or CONFIG.Billiard.DefaultTestPower
+    local effectivePower = (rawPower > 0.02) and rawPower or CONFIG.Billiard.DefaultTestPower
 
     -- 4. Adaptive Drag Budget + Settle Pass agar selalu mulus 60+ FPS saat digeser maupun diam
     local now = os.clock()
-    if billiard.lastRawAngle == nil or math.abs(angle - billiard.lastRawAngle) > 0.0015 then
+    if billiard.lastRawAngle == nil or math.abs(angle - billiard.lastRawAngle) > 0.0012 then
         billiard.lastRawAngle = angle
         billiard.lastAngleMoveAt = now
     end
-    local isDraggingCue = (now - billiard.lastAngleMoveAt) < 0.16
+    local isDraggingCue = (now - billiard.lastAngleMoveAt) < 0.14
 
-    if isDraggingCue and (now - billiard.lastSimRunAt) < (CONFIG.Billiard.DragSimInterval or 0.04) and billiard.cachedSim ~= nil then
+    if isDraggingCue and (now - billiard.lastSimRunAt) < (CONFIG.Billiard.DragSimInterval or 0.033) and billiard.cachedSim ~= nil then
         return
     end
 
-    local qAngle = isDraggingCue and (math.floor(angle * 480 + 0.5) / 480) or (math.floor(angle * 2000 + 0.5) / 2000)
+    local qAngle = isDraggingCue and (math.floor(angle * 720 + 0.5) / 720) or (math.floor(angle * 2000 + 0.5) / 2000)
 
     local hashBuf = billiard.hashBuf
     table.clear(hashBuf)
@@ -6082,8 +6164,8 @@ local function stepBilliardGuide()
     local sim = billiard.cachedSim
     if billiard.lastSimHash ~= simHash or not sim then
         billiard.lastSimRunAt = now
-        local simTimeLimit = isDraggingCue and (CONFIG.Billiard.DragSimTime or 1.15) or (CONFIG.Billiard.MaxSimTime or 3.6)
-        local trackedLimit = isDraggingCue and 2 or (CONFIG.Billiard.MaxTrackedBalls or 6)
+        local simTimeLimit = isDraggingCue and (CONFIG.Billiard.DragSimTime or 1.45) or (CONFIG.Billiard.MaxSimTime or 3.8)
+        local trackedLimit = isDraggingCue and math.min(5, CONFIG.Billiard.MaxTrackedBalls or 8) or (CONFIG.Billiard.MaxTrackedBalls or 8)
         sim = simulateFullTrajectory(layout, clothFrame, cueX, cueY, qAngle, effectivePower, spinX, spinY, simTimeLimit, trackedLimit)
         billiard.cachedSim = sim
         billiard.lastSimHash = simHash
@@ -6210,6 +6292,7 @@ local function stepBilliardGuide()
     setBilliardStatus("Status Biliar (" .. tbl.Name .. "): " .. statusSummary)
 end
 
+pcall(ensureBilliardTriggerHooks)
 billiard.stepBilliardGuide = stepBilliardGuide
 billiard.autoAimBestPocketShot = autoAimBestPocketShot
 billiard.dumpBilliardDebugInfo = dumpBilliardDebugInfo
@@ -6283,9 +6366,9 @@ local billiardStepTimer = 0
 
 track(RunService.RenderStepped:Connect(function(dt)
     if state.esp then
-        espMod.accumulator = (espMod.accumulator or 0) + dt
-        if espMod.accumulator >= CONFIG.ESP.UpdateInterval then
-            espMod.accumulator = 0
+        espAccumulator += dt
+        if espAccumulator >= CONFIG.ESP.UpdateInterval then
+            espAccumulator = 0
             pcall(espMod.updateEsp)
         end
     end
@@ -6720,8 +6803,8 @@ addFeature(BilliardTab, {
 
 BilliardTab:CreateSlider({
     Name = "Radius Deteksi Meja Dekat Karakter",
-    Range = { 4, 30 },
-    Increment = 1,
+    Range = { 14, 60 },
+    Increment = 2,
     Suffix = " studs",
     CurrentValue = CONFIG.Billiard.MaxTableDistance,
     Flag = "JoytribeBilliardMaxDist",
