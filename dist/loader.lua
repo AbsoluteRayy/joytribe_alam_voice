@@ -5694,7 +5694,6 @@ local function dumpBilliardDebugInfo()
         "LastDebug: " .. tostring(billiard.lastDebugInfo),
     }
     local out = table.concat(lines, "\n")
-")
     if typeof(setclipboard) == "function" then
         setclipboard(out)
         notify("Debug Biliar tersalin ke Clipboard!")
