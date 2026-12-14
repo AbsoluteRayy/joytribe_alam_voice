@@ -1,10 +1,10 @@
 --[[
-    Script Alam Voice izin tampil (Rayfield) - Catalog Edition + Super-GM Chess Engine v4 (Zero-FPS-Drop Turbo)
+    Script Alam Voice izin tampil (Rayfield) - Catalog Edition + Super-GM Chess Engine v4 + Billiard Physics Predictor
     Optimasi Performa & Kecepatan Berpikir AI v4:
     - Zero-FPS-Drop Frame Budget Time-Slicing (0.55 ms/frame + RunService.Heartbeat:Wait() + cek tiap 32 node): Mencegah drop FPS saat menganalisis variasi dalam.
     - Zero-Table-Allocation Move Generator & Raycast-Free Attack Detector: Menghilangkan pembuatan tabel & pemanggilan string.lower() di dalam hot-loop pencarian sehingga 4x-6x lebih cepat.
     - TT-Move-First Ordering (Tanpa SEE di MoveGen biasa, SEE hanya di Quiescence & Pruning) + Reverse Futility Pruning (RFP) + Late Move Pruning (LMP) + Razoring.
-    - Tetap mempertahankan PeSTO Tapered Eval, Master Opening Book (2800+ ELO), Anti-Rook-Shuffle, dan Contempt Dinamis.
+    - Billiard 3D Full Trajectory Guide & Auto-Aim (8-Ball / 9-Ball): Menggunakan simulasi fisika 240Hz eksak sesuai Power % & Spin (termasuk pantulan rail, jalur bola target, jalur cue ball, serta indikator hijau jika bola target masuk lubang).
 ]]
 
 local Players = game:GetService("Players")
@@ -16,7 +16,9 @@ local CoreGui = game:GetService("CoreGui")
 local VirtualInputManager = game:GetService("VirtualInputManager")
 
 local LocalPlayer = Players.LocalPlayer
-if not LocalPlayer then
+if LocalPlayer then
+    -- ready
+else
     error("[Joytribe] Players.LocalPlayer nil. Jalankan setelah game selesai load.")
 end
 
@@ -74,6 +76,18 @@ local CONFIG = {
         FromColor = Color3.fromRGB(0, 215, 255),
         ToColor = Color3.fromRGB(40, 130, 255),
         LineColor = Color3.fromRGB(0, 235, 255),
+    },
+    Billiard = {
+        MaxSimSteps = 900,                 -- batas maksimal langkah simulasi (900 step @ 240Hz = 3.75 detik lintasan)
+        HideDefaultGuide = true,           -- sembunyikan strip putih pendek bawaan agar garis panjang terlihat jelas
+        ShowCuePath = true,                -- tampilkan jalur pantulan bola putih setelah tabrakan
+        ShowObjectPath = true,             -- tampilkan jalur penuh bola target (hijau jika masuk lubang)
+        LineThickness = 0.045,
+        AimLineColor = Color3.fromRGB(0, 230, 255),
+        CuePathColor = Color3.fromRGB(255, 210, 60),
+        ObjectMissColor = Color3.fromRGB(255, 115, 55),
+        ObjectPotColor = Color3.fromRGB(50, 255, 110),
+        DefaultTestPower = 0.65,
     },
 }
 
@@ -204,10 +218,12 @@ local state = {
     chessMiniBoard = true,
     chessAutoMove = false,
     chessAutoPromo = false,
+    billiardGuide = true,
 }
 
 -- ---------------------------------------------------------------------------
 local chess
+local billiard
 local espMod = {}
 do
 -- ESP (Throttled + Table Reuse)
@@ -615,6 +631,9 @@ tpMod.saveCurrentCFrame = function()
 end
 tpMod.returnSavedCFrame = function()
     if savedCFrame then teleportTo(savedCFrame) else notify("Belum ada posisi tersimpan") end
+end
+tpMod.hasSavedCFrame = function()
+    return savedCFrame ~= nil
 end
 tpMod.cancel = function() teleportToken += 1 end
 end
@@ -1617,6 +1636,7 @@ avMod.setGearBypass = setGearBypass
 avMod.setAntiSlip = setAntiSlip
 avMod.maintainGearVisualAndReadyState = maintainGearVisualAndReadyState
 avMod.fireEquippedGearDirect = fireEquippedGearDirect
+avMod.clickGuiObject = clickGuiObject
 end
 
 do
@@ -1693,7 +1713,6 @@ local PROMO_CODE_TO_ID = {
     n = "KUDA",
 }
 
--- PeSTO Midgame & Endgame Piece Values (centipawns, terkalibrasi gaya 2800+ ELO)
 local MG_VALUE = { p = 82, n = 337, b = 365, r = 477, q = 1025, k = 20000 }
 local EG_VALUE = { p = 94, n = 281, b = 297, r = 512, q = 936,  k = 20000 }
 local SEE_VALUE = {
@@ -1705,7 +1724,6 @@ local PHASE_WEIGHTS = {
     p = 0, n = 1, b = 1, r = 2, q = 4, k = 0,
 }
 
--- Orientasi tabel: baris 1 = rank 1 (sisi Putih), baris 8 = rank 8 (sisi lawan Putih)
 local PST_PAWN_MG = {
     {   0,   0,   0,   0,   0,   0,   0,   0 },
     { -35,  -1, -20, -23, -15,  24,  38, -22 },
@@ -1720,7 +1738,7 @@ local PST_PAWN_MG = {
 local PST_PAWN_EG = {
     {   0,   0,   0,   0,   0,   0,   0,   0 },
     {  13,   8,   8,  10,  13,   0,   2,  -7 },
-    {   4,   7,  -6,   1,   0,  -5,  -1,  -8 },
+    {   4,   7,  -6,  1,   0,  -5,  -1,  -8 },
     {  13,   9,  -3,  -7,  -7,  -8,   3,  -1 },
     {  32,  24,  13,   5,  -2,   4,  17,  17 },
     {  94, 100,  85,  67,  56,  53,  82,  84 },
@@ -1772,7 +1790,6 @@ local PST_BISHOP_EG = {
     { -14, -21, -11,  -8,  -7,  -9, -17, -24 },
 }
 
--- Benteng di a1/h1 tidak mendapat bonus bolak-balik di rank 1; hanya lajur tengah d1/e1/f1/c1 dan baris ke-7 yang bernilai
 local PST_ROOK_MG = {
     { -18, -12,  -2,   8,  10,   6, -12, -20 },
     { -28, -16, -12,  -4,  -2,  -8, -18, -30 },
@@ -1897,10 +1914,6 @@ local function setChessStatus(text)
     end
 end
 
--- ---------------------------------------------------------------------------
--- Master Opening Repertoire (2800+ ELO Chess.com & Top Engine Theory)
--- Tanpa gambit spekulatif; mengutamakan kontrol pusat, pengembangan cepat & struktur solid
--- ---------------------------------------------------------------------------
 local OPENING_BOOK_MASTER = {}
 local OPENING_BOOK_POSITIONAL = {}
 local OPENING_BOOK_SHARP = {}
@@ -1960,7 +1973,6 @@ local function registerOpeningLine(targetBook, uciLine, lineName)
     end
 end
 
--- Solid / Master (2800+ ELO Mainlines)
 registerOpeningLine(OPENING_BOOK_MASTER, "e2e4 e7e5 g1f3 b8c6 f1b5 g8f6 e1g1 f6e4 d2d4 e4d6 b5c6 d7c6 d4e5 d6f5 d1d8 e8d8", "Ruy Lopez Berlin (2800+)")
 registerOpeningLine(OPENING_BOOK_MASTER, "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6 e1g1 f8e7 f1e1 b7b5 a4b3 d7d6 c2c3 e8g8 h2h3", "Ruy Lopez Closed Chigorin")
 registerOpeningLine(OPENING_BOOK_MASTER, "e2e4 e7e5 g1f3 b8c6 f1c4 f8c5 c2c3 g8f6 d2d3 d7d6 e1g1 a7a6 a2a4 c5a7", "Giuoco Pianissimo (GM Main)")
@@ -1972,23 +1984,18 @@ registerOpeningLine(OPENING_BOOK_MASTER, "d2d4 d7d5 c2c4 e7e6 b1c3 g8f6 c4d5 e6d
 registerOpeningLine(OPENING_BOOK_MASTER, "d2d4 g8f6 c2c4 e7e6 g1f3 d7d5 b1c3 f8e7 c1f4 e8g8 e2e3 b8d7", "QGD Harrwitz Attack")
 registerOpeningLine(OPENING_BOOK_MASTER, "d2d4 g8f6 c2c4 e7e6 b1c3 f8b4 e2e3 e8g8 f1d3 d7d5 g1f3 c7c5 e1g1", "Nimzo-Indian Rubinstein")
 
--- Positional / Catalan & London
 registerOpeningLine(OPENING_BOOK_POSITIONAL, "d2d4 g8f6 c2c4 e7e6 g1f3 d7d5 g2g3 f8e7 f1g2 e8g8 e1g1 d5c4 d1c2 a7a6 c2c4 b7b5", "Catalan Open (Carlsen/Kramnik)")
 registerOpeningLine(OPENING_BOOK_POSITIONAL, "d2d4 g8f6 c2c4 e7e6 g1f3 d7d5 g2g3 f8e7 f1g2 e8g8 e1g1 c7c6 b1d2 b7b6", "Catalan Closed Mainline")
 registerOpeningLine(OPENING_BOOK_POSITIONAL, "d2d4 d7d5 c1f4 g8f6 e2e3 c7c5 c2c3 b8c6 b1d2 e7e6 g1f3 f8d6 f4g3 e8g8 f1d3", "London System Master")
 registerOpeningLine(OPENING_BOOK_POSITIONAL, "c2c4 e7e5 b1c3 g8f6 g1f3 b8c6 g2g3 d7d5 c4d5 f6d5 f1g2 d5b6 e1g1 f8e7", "English Four Knights")
 registerOpeningLine(OPENING_BOOK_POSITIONAL, "g1f3 d7d5 g2g3 g8f6 f1g2 c7c6 e1g1 c8g4 d2d3 b8d7 b1d2 e7e5 e2e4", "King's Indian Attack (GM)")
 
--- Sharp / Tactical (Non-Gambit Sound Lines)
 registerOpeningLine(OPENING_BOOK_SHARP, "e2e4 c7c5 g1f3 d7d6 d2d4 c5d4 f3d4 g8f6 b1c3 a7a6 c1g5 e7e6 f2f4 f8e7 d1f3", "Sicilian Najdorf 6.Bg5")
 registerOpeningLine(OPENING_BOOK_SHARP, "e2e4 c7c5 g1f3 e7e6 d2d4 c5d4 f3d4 b8c6 b1c3 d8c7 c1e3 a7a6 f1d3 g8f6 e1g1", "Sicilian Taimanov Main")
 registerOpeningLine(OPENING_BOOK_SHARP, "d2d4 g8f6 c2c4 g7g6 b1c3 f8g7 e2e4 d7d6 g1f3 e8g8 f1e2 e7e5 e1g1 b8c6 d4d5 c6e7", "King's Indian Mar del Plata")
 registerOpeningLine(OPENING_BOOK_SHARP, "d2d4 g8f6 c2c4 g7g6 b1c3 d7d5 c4d5 f6d5 e2e4 d5c3 b2c3 f8g7 f1c4 c7c5 g1e2", "Grunfeld Exchange (2800+)")
 registerOpeningLine(OPENING_BOOK_SHARP, "e2e4 e7e6 d2d4 d7d5 b1c3 f8b4 e4e5 c7c5 a2a3 b4c3 b2c3 g8e7 d1g4", "French Winawer Poisoned")
 
--- ---------------------------------------------------------------------------
--- Zero-Allocation Board State, Zobrist & Make/Unmake Engine
--- ---------------------------------------------------------------------------
 local ZOBRIST_H1 = {}
 local ZOBRIST_H2 = {}
 local PIECE_HASH_IDS = {
@@ -2018,7 +2025,6 @@ for sq = 1, 64 do
     ZOBRIST_EP_H2[sq] = rng:NextInteger(0, 4194303)
 end
 
--- Castle bitmask: 1=K, 2=Q, 4=k, 8=q
 local function castleStrToMask(castleStr)
     if type(castleStr) ~= "string" then
         return 15
@@ -2032,18 +2038,13 @@ local function castleStrToMask(castleStr)
 end
 
 local CASTLE_MASK_UPDATE = table.create(64, 15)
-CASTLE_MASK_UPDATE[5] = bit32.bnot(3)   -- e1: hapus K, Q
-CASTLE_MASK_UPDATE[8] = bit32.bnot(1)   -- h1: hapus K
-CASTLE_MASK_UPDATE[1] = bit32.bnot(2)   -- a1: hapus Q
-CASTLE_MASK_UPDATE[61] = bit32.bnot(12) -- e8: hapus k, q
-CASTLE_MASK_UPDATE[64] = bit32.bnot(4)  -- h8: hapus k
-CASTLE_MASK_UPDATE[57] = bit32.bnot(8)  -- a8: hapus q
+CASTLE_MASK_UPDATE[5] = bit32.bnot(3)
+CASTLE_MASK_UPDATE[8] = bit32.bnot(1)
+CASTLE_MASK_UPDATE[1] = bit32.bnot(2)
+CASTLE_MASK_UPDATE[61] = bit32.bnot(12)
+CASTLE_MASK_UPDATE[64] = bit32.bnot(4)
+CASTLE_MASK_UPDATE[57] = bit32.bnot(8)
 
--- Lookup table tanpa alokasi untuk karakter bidak, warna, tipe, dan koordinat 1..64
-local PIECE_COLOR_MAP = {
-    P = "w", N = "w", B = "w", R = "w", Q = "w", K = "w",
-    p = "b", n = "b", b = "b", r = "b", q = "b", k = "b",
-}
 local PIECE_LOWER_MAP = {
     P = "p", N = "n", B = "b", R = "r", Q = "q", K = "k",
     p = "p", n = "n", b = "b", r = "r", q = "q", k = "k",
@@ -2061,7 +2062,6 @@ for sq = 1, 64 do
     SQ_RANK1[sq] = math.floor((sq - 1) / 8) + 1
 end
 
--- Flat offset arrays (menghindari nested table & ipairs di dalam hot-loop)
 local KNIGHT_DR = { -2, -2, -1, -1,  1, 1,  2, 2 }
 local KNIGHT_DF = { -1,  1, -2,  2, -2, 2, -1, 1 }
 local KING_DR   = { -1, -1, -1,  0, 0,  1, 1, 1 }
@@ -2072,10 +2072,6 @@ local ROOK_DR   = { -1, 1,  0, 0 }
 local ROOK_DF   = {  0, 0, -1, 1 }
 local QUEEN_DR  = { -1, -1,  1, 1, -1, 1,  0, 0 }
 local QUEEN_DF  = { -1,  1, -1, 1,  0, 0, -1, 1 }
-
-local function getPieceColor(ch)
-    return PIECE_COLOR_MAP[ch]
-end
 
 local function createBoardState(boardStr, turnColor, castleStr, epSq)
     local grid = table.create(64, ".")
@@ -2244,7 +2240,6 @@ local function isKingInCheckState(st, color)
     return isSquareAttacked(st.grid, SQ_RANK1[kingSq], SQ_FILE0[kingSq], enemyColor)
 end
 
--- Zero-allocation in-place makeMove & unmakeMove
 local function makeMove(st, mv)
     local grid = st.grid
     local fromSq = mv.fromSq
@@ -2404,9 +2399,6 @@ local function unmakeNullMove(st)
     st.h2 = u.h2
 end
 
--- ---------------------------------------------------------------------------
--- Static Exchange Evaluation (SEE) (Dipanggil hanya untuk Capture Ordering & Quiescence)
--- ---------------------------------------------------------------------------
 local function getSmallestAttacker(grid, trk, tfl, byColor)
     if byColor == "w" then
         local prk = trk - 1
@@ -2570,8 +2562,6 @@ local function evaluateSEE(st, mv)
         attVal = promoVal
     end
 
-    -- Fast-path: jika bidak korban bernilai jauh lebih besar dari penyerang (mis. PxQ atau NxR),
-    -- pertukaran pasti menang tanpa perlu simulasi SEE penuh!
     if targetVal >= attVal + 140 then
         return targetVal - attVal
     end
@@ -2623,9 +2613,6 @@ local function evaluateSEE(st, mv)
     return seeGain[1]
 end
 
--- ---------------------------------------------------------------------------
--- Fast Move Generator (MVV-LVA + TT-Move First, Zero Table-Alloc di Inner Loop)
--- ---------------------------------------------------------------------------
 local PROMO_PIECES = { "q", "n", "r", "b" }
 local MVV_VICTIM_SCORE = {
     q = 9600, Q = 9600,
@@ -2644,7 +2631,6 @@ local LVA_ATTACKER_PENALTY = {
 }
 
 local function sortMovesByOrder(moves, n)
-    -- Insertion sort in-place: jauh lebih cepat daripada table.sort dengan closure baru pada list 20-40 item!
     for i = 2, n do
         local cur = moves[i]
         local curOrd = cur.order
@@ -2911,9 +2897,6 @@ local function generateStrictlyLegalMoves(st)
     return legal
 end
 
--- ---------------------------------------------------------------------------
--- PeSTO Tapered Evaluation + Hanging Piece Detection + Anti-Rook-Shuffle
--- ---------------------------------------------------------------------------
 local wPawnsByFile = table.create(8, 0)
 local bPawnsByFile = table.create(8, 0)
 local wMaxPawnRk = table.create(8, 0)
@@ -3315,9 +3298,6 @@ local function hasNonPawnMaterial(st, color)
     return false
 end
 
--- ---------------------------------------------------------------------------
--- Zero-FPS-Drop Micro-Sliced PVS + Aspiration + RFP + LMP + SEE Quiescence
--- ---------------------------------------------------------------------------
 local searchCpuBudget = 0.35
 local searchCpuUsed = 0
 local searchSliceStart = 0
@@ -3327,7 +3307,6 @@ local searchCanAbort = false
 local searchCanYield = false
 local rootSideColor = "w"
 
--- Micro time-slice 0.55 ms per frame + RunService.Heartbeat:Wait() agar render frame 60-144 FPS tidak pernah tersendat
 local SLICE_MAX_SECONDS = 0.00055
 
 local function checkSearchBudget()
@@ -3377,7 +3356,6 @@ local function quiesceSearch(st, alpha, beta, qPly)
     for i = 1, #moves do
         local mv = moves[i]
         if not inCheck then
-            -- Delta pruning cepat sebelum SEE
             local capP = st.grid[mv.toSq]
             local maxGain = (capP ~= "." and SEE_VALUE[capP] or 100) + (mv.promo and 860 or 0)
             if standPat + maxGain + 180 < alpha then
@@ -3493,7 +3471,6 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
     local isPvNode = (beta - alpha) > 1
     local staticEval = nil
 
-    -- Reverse Futility Pruning (RFP) & Razoring pada node non-PV kedalaman dangkal
     if not isPvNode and not inCheck and ply > 0 and depth <= 3 and math.abs(beta) < 50000 then
         staticEval = evaluateState(st)
         local rfpMargin = 115 * depth
@@ -3505,7 +3482,6 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
         end
     end
 
-    -- Null-Move Pruning (NMP)
     if allowNull and not isPvNode and not inCheck and ply > 0 and depth >= 3 and hasNonPawnMaterial(st, side) then
         local R = (depth >= 6) and 3 or 2
         makeNullMove(st)
@@ -3524,7 +3500,6 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
     local k1 = chess.killers1[ply]
     local k2 = chess.killers2[ply]
 
-    -- Move ordering langsung dilakukan saat generatePseudoMoves tanpa pass & sort kedua!
     local pseudoMoves = generatePseudoMoves(st, false, ttFrom, ttTo, k1, k2)
     local numPseudo = #pseudoMoves
     if numPseudo == 0 then
@@ -3539,7 +3514,6 @@ local function negamaxSearch(st, depth, ply, alpha, beta, allowNull)
     for i = 1, numPseudo do
         local mv = pseudoMoves[i]
 
-        -- Late Move Pruning (LMP): pangkas langkah tenang di urutan belakang pada kedalaman 1..3
         if legalCount >= lmpLimit and not mv.isCapture and not mv.promo and math.abs(alpha) < 50000 then
             continue
         end
@@ -3764,7 +3738,6 @@ local function computeBestChessMove(turnState, myColor, allowYield)
         return (a.rootScore or -math.huge) > (b.rootScore or -math.huge)
     end)
 
-    -- Depth 1..3 instan (dijamin selesai dalam < 2ms), lalu time-sliced untuk d4..maxDepth
     local minDepth = 3
     local maxDepth = math.clamp(CONFIG.Chess.Depth or 7, 3, 10)
 
@@ -3874,7 +3847,6 @@ local function computeBestChessMove(turnState, myColor, allowYield)
     }
 end
 
--- ---------------------------------------------------------------------------
 chess._PROMO_CODE_TO_ID = PROMO_CODE_TO_ID
 chess._sqToFileRank = sqToFileRank
 chess._frToSq1 = frToSq1
@@ -3894,8 +3866,7 @@ local setChessStatus = chess._setChessStatus
 local createBoardState = chess._createBoardState
 local getBoardHash = chess._getBoardHash
 local computeBestChessMove = chess._computeBestChessMove
--- 3D Blue Board Guideline Markers (State-Cached)
--- ---------------------------------------------------------------------------
+
 local function ensureChessMarkers()
     if not chess.fromMarker or not chess.fromMarker.Parent then
         local p = Instance.new("Part")
@@ -4006,9 +3977,6 @@ local function destroyChessMarkers()
     end
 end
 
--- ---------------------------------------------------------------------------
--- 2D Mini-Board Guideline HUD + Promo Modal Helper
--- ---------------------------------------------------------------------------
 local function ensureMiniBoardGui()
     if chess.miniGui and chess.miniGui.Parent then
         return chess.miniGui
@@ -4304,7 +4272,7 @@ local function stepPromotionModalHelper()
 
         if state.chessAutoPromo and (os.clock() - chess.lastPromoClickAt) >= 0.35 then
             chess.lastPromoClickAt = os.clock()
-            clickGuiObject(bestBtn)
+            avMod.clickGuiObject(bestBtn)
             notify("Promosi Terbaik dipilih: " .. targetChoice)
         end
     end
@@ -4312,9 +4280,6 @@ local function stepPromotionModalHelper()
     return true
 end
 
--- ---------------------------------------------------------------------------
--- ChessService State Sync & Board Geometry
--- ---------------------------------------------------------------------------
 local function purgeLegacyDebugListeners(signal)
     if typeof(getconnections) ~= "function" or not signal then
         return
@@ -4850,7 +4815,6 @@ local function stepChessAssistant()
     end
 end
 
--- ---------------------------------------------------------------------------
 chess.hideChessMarkers = hideChessMarkers
 chess.destroyChessMarkers = destroyChessMarkers
 chess.destroyMiniBoardGui = destroyMiniBoardGui
@@ -4859,6 +4823,568 @@ chess.getMyActiveTurnState = getMyActiveTurnState
 chess.executeChessMoveNow = executeChessMoveNow
 chess.dumpChessDebugInfo = dumpChessDebugInfo
 chess.stepChessAssistant = stepChessAssistant
+end
+
+-- ===========================================================================
+-- Billiard 3D Full Trajectory Guide & Auto-Aim (Physics.Simulate 240Hz Exact)
+-- ===========================================================================
+do
+billiard = {
+    initialized = false,
+    knit = nil,
+    controller = nil,
+    physicsMod = nil,
+    configMod = nil,
+    rulesMod = nil,
+    statusLabel = nil,
+    lastStatusText = "",
+    guideFolder = nil,
+    aimParts = {},
+    objParts = {},
+    cueParts = {},
+    impactRing = nil,
+    potRing = nil,
+}
+
+local function setBilliardStatus(text)
+    if billiard.statusLabel and billiard.lastStatusText ~= text then
+        billiard.lastStatusText = text
+        billiard.statusLabel:Set(text)
+    end
+end
+
+local function initBilliardModules()
+    if billiard.initialized and billiard.controller and billiard.physicsMod and billiard.configMod then
+        return true
+    end
+
+    local packages = ReplicatedStorage:FindFirstChild("Packages")
+    local knitMod = packages and packages:FindFirstChild("Knit")
+    local miniGames = ReplicatedStorage:FindFirstChild("MiniGames")
+    local billiardFolder = miniGames and miniGames:FindFirstChild("Billiard")
+    local physicsInst = billiardFolder and billiardFolder:FindFirstChild("Physics")
+    local configInst = billiardFolder and billiardFolder:FindFirstChild("Config")
+    local rulesInst = billiardFolder and billiardFolder:FindFirstChild("Rules")
+
+    if not (knitMod and physicsInst and configInst) then
+        return false
+    end
+
+    if not billiard.knit then
+        local okK, k = pcall(require, knitMod)
+        if okK and type(k) == "table" then
+            billiard.knit = k
+        end
+    end
+
+    if billiard.knit and not billiard.controller and type(billiard.knit.GetController) == "function" then
+        local okC, ctrl = pcall(billiard.knit.GetController, billiard.knit, "BilliardController")
+        if okC and type(ctrl) == "table" then
+            billiard.controller = ctrl
+        end
+    end
+
+    if not billiard.physicsMod then
+        local okP, phys = pcall(require, physicsInst)
+        if okP and type(phys) == "table" then
+            billiard.physicsMod = phys
+        end
+    end
+
+    if not billiard.configMod then
+        local okCfg, cfg = pcall(require, configInst)
+        if okCfg and type(cfg) == "table" then
+            billiard.configMod = cfg
+        end
+    end
+
+    if rulesInst and not billiard.rulesMod then
+        local okR, rls = pcall(require, rulesInst)
+        if okR and type(rls) == "table" then
+            billiard.rulesMod = rls
+        end
+    end
+
+    if billiard.controller and billiard.physicsMod and billiard.configMod then
+        billiard.initialized = true
+        return true
+    end
+    return false
+end
+
+local function ensureBilliardGuideFolder()
+    if not billiard.guideFolder or not billiard.guideFolder.Parent then
+        local folder = Instance.new("Folder")
+        folder.Name = randomName()
+        folder.Parent = Workspace
+        billiard.guideFolder = folder
+        table.clear(billiard.aimParts)
+        table.clear(billiard.objParts)
+        table.clear(billiard.cueParts)
+        billiard.impactRing = nil
+        billiard.potRing = nil
+    end
+    return billiard.guideFolder
+end
+
+local function getOrCreateSegmentPart(pool, idx, color, thickness)
+    local folder = ensureBilliardGuideFolder()
+    local part = pool[idx]
+    if not part or not part.Parent then
+        part = Instance.new("Part")
+        part.Name = randomName()
+        part.Anchored = true
+        part.CanCollide = false
+        part.CanQuery = false
+        part.CanTouch = false
+        part.CastShadow = false
+        part.Material = Enum.Material.Neon
+        part.Transparency = 0.08
+        part.Parent = folder
+        pool[idx] = part
+    end
+    part.Color = color
+    part.Size = Vector3.new(thickness, thickness * 0.45, 1)
+    return part
+end
+
+local function getOrCreateRingPart(fieldName, diameter, color)
+    local folder = ensureBilliardGuideFolder()
+    local ring = billiard[fieldName]
+    if not ring or not ring.Parent then
+        ring = Instance.new("Part")
+        ring.Name = randomName()
+        ring.Shape = Enum.PartType.Cylinder
+        ring.Anchored = true
+        ring.CanCollide = false
+        ring.CanQuery = false
+        ring.CanTouch = false
+        ring.CastShadow = false
+        ring.Material = Enum.Material.Neon
+        ring.Transparency = 0.2
+        ring.Parent = folder
+        billiard[fieldName] = ring
+    end
+    ring.Color = color
+    ring.Size = Vector3.new(0.035, diameter, diameter)
+    return ring
+end
+
+local function hidePoolFrom(pool, startIdx)
+    for i = startIdx, #pool do
+        local p = pool[i]
+        if p and p.Parent then
+            p.Transparency = 1
+        end
+    end
+end
+
+local function hideBilliardGuide()
+    hidePoolFrom(billiard.aimParts, 1)
+    hidePoolFrom(billiard.objParts, 1)
+    hidePoolFrom(billiard.cueParts, 1)
+    if billiard.impactRing and billiard.impactRing.Parent then
+        billiard.impactRing.Transparency = 1
+    end
+    if billiard.potRing and billiard.potRing.Parent then
+        billiard.potRing.Transparency = 1
+    end
+end
+
+local function destroyBilliardGuide()
+    table.clear(billiard.aimParts)
+    table.clear(billiard.objParts)
+    table.clear(billiard.cueParts)
+    billiard.impactRing = nil
+    billiard.potRing = nil
+    if billiard.guideFolder then
+        pcall(function() billiard.guideFolder:Destroy() end)
+        billiard.guideFolder = nil
+    end
+end
+
+local function cloneBallLayout(layout)
+    local copy = {}
+    if type(layout) ~= "table" then
+        return copy
+    end
+    for _, b in ipairs(layout) do
+        table.insert(copy, {
+            id = b.id,
+            x = b.x,
+            y = b.y,
+            vx = b.vx or 0,
+            vy = b.vy or 0,
+            wx = b.wx or 0,
+            wy = b.wy or 0,
+            wz = b.wz or 0,
+            pocketed = b.pocketed == true,
+        })
+    end
+    return copy
+end
+
+local function findBallById(layout, id)
+    if type(layout) ~= "table" then
+        return nil
+    end
+    for _, b in ipairs(layout) do
+        if b.id == id then
+            return b
+        end
+    end
+    return nil
+end
+
+local function renderPolyline3D(pool, points, color, thickness)
+    local used = 0
+    for i = 1, #points - 1 do
+        local p1 = points[i]
+        local p2 = points[i + 1]
+        local dist = (p2 - p1).Magnitude
+        if dist > 0.015 then
+            used += 1
+            local seg = getOrCreateSegmentPart(pool, used, color, thickness)
+            seg.Size = Vector3.new(thickness, thickness * 0.45, dist)
+            seg.CFrame = CFrame.lookAt((p1 + p2) * 0.5, p2)
+            seg.Transparency = 0.08
+        end
+    end
+    hidePoolFrom(pool, used + 1)
+end
+
+-- Simulasi fisika penuh 240Hz sesuai Power % dan Spin dari controller saat ini
+local function simulateFullTrajectory(layout, view, angle, power, spinX, spinY)
+    local phys = billiard.physicsMod
+    local cfg = billiard.configMod
+    if not (phys and cfg and view) then
+        return nil
+    end
+
+    local cueBefore = findBallById(layout, 0)
+    if not cueBefore or cueBefore.pocketed then
+        return nil
+    end
+
+    local dirX = math.cos(angle)
+    local dirY = math.sin(angle)
+    local pwr = math.clamp(power or CONFIG.Billiard.DefaultTestPower, 0.02, 1)
+
+    -- Prediksi kontak pertama persis seperti client untuk mendeteksi bola target pertama
+    local hitPred = nil
+    if type(phys.Predict) == "function" then
+        local okP, resP = pcall(phys.Predict, layout, dirX, dirY)
+        if okP and type(resP) == "table" then
+            hitPred = resP
+        end
+    end
+
+    local targetId = hitPred and hitPred.targetId or nil
+    local simLayout = cloneBallLayout(layout)
+
+    local okSim, simResult = pcall(phys.Simulate, simLayout, {
+        DirX = dirX,
+        DirY = dirY,
+        Power = pwr,
+        SpinX = spinX or 0,
+        SpinY = spinY or 0,
+    })
+
+    if not okSim or type(simResult) ~= "table" then
+        return nil
+    end
+
+    local frames = simResult.Frames or {}
+    local pots = simResult.Pots or {}
+    local ballRadius = (cfg.Physics and cfg.Physics.BallRadius) or 0.14
+    local yLift = ballRadius + 0.015
+
+    local cuePoints = {}
+    local objPoints = {}
+    local prevCue2D = Vector2.new(cueBefore.x, cueBefore.y)
+    table.insert(cuePoints, view:TableToWorld(prevCue2D.X, prevCue2D.Y, yLift))
+
+    local targetBefore = targetId and findBallById(layout, targetId) or nil
+    local prevObj2D = targetBefore and Vector2.new(targetBefore.x, targetBefore.y) or nil
+    if prevObj2D then
+        table.insert(objPoints, view:TableToWorld(prevObj2D.X, prevObj2D.Y, yLift))
+    end
+
+    local maxFrames = math.min(#frames, CONFIG.Billiard.MaxSimSteps or 900)
+    local sampleStride = 2
+    for fIdx = 1, maxFrames, sampleStride do
+        local frame = frames[fIdx]
+        if type(frame) == "table" then
+            local cPos = frame[0]
+            if type(cPos) == "table" and not cPos.pocketed then
+                local curC = Vector2.new(cPos.x, cPos.y)
+                if (curC - prevCue2D).Magnitude >= 0.025 then
+                    table.insert(cuePoints, view:TableToWorld(curC.X, curC.Y, yLift))
+                    prevCue2D = curC
+                end
+            end
+
+            if targetId and prevObj2D then
+                local tPos = frame[targetId]
+                if type(tPos) == "table" then
+                    local curT = Vector2.new(tPos.x, tPos.y)
+                    if (curT - prevObj2D).Magnitude >= 0.02 then
+                        table.insert(objPoints, view:TableToWorld(curT.X, curT.Y, yLift))
+                        prevObj2D = curT
+                    end
+                    if tPos.pocketed then
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    local targetPocketed = false
+    local cueScratch = false
+    for _, pot in ipairs(pots) do
+        if pot.id == 0 then
+            cueScratch = true
+        elseif targetId and pot.id == targetId then
+            targetPocketed = true
+        end
+    end
+
+    local impactWorld = nil
+    local ghostWorld = nil
+    local aimPoints = {}
+    table.insert(aimPoints, view:TableToWorld(cueBefore.x, cueBefore.y, yLift))
+
+    if hitPred and type(hitPred.hitX) == "number" and type(hitPred.hitY) == "number" then
+        ghostWorld = view:TableToWorld(hitPred.hitX, hitPred.hitY, yLift)
+        table.insert(aimPoints, ghostWorld)
+        if targetBefore then
+            impactWorld = view:TableToWorld(targetBefore.x, targetBefore.y, yLift)
+        end
+    elseif #cuePoints >= 2 then
+        table.insert(aimPoints, cuePoints[2])
+    end
+
+    return {
+        targetId = targetId,
+        targetPocketed = targetPocketed,
+        cueScratch = cueScratch,
+        pots = pots,
+        aimPoints = aimPoints,
+        cuePoints = cuePoints,
+        objPoints = objPoints,
+        ghostWorld = ghostWorld,
+        impactWorld = impactWorld,
+        ballRadius = ballRadius,
+    }
+end
+
+-- Auto-Aim: memindai sudut 360 derajat (coarse + fine) untuk mencari tembakan sah yang mem-pot bola target tanpa scratch
+local function autoAimBestPocketShot()
+    if not initBilliardModules() then
+        notify("Modul Biliar belum siap")
+        return
+    end
+
+    local ctrl = billiard.controller
+    local rules = billiard.rulesMod
+    local cfg = billiard.configMod
+    local st = type(ctrl._myState) == "function" and ctrl:_myState() or nil
+    if not st or not st.id then
+        notify("Kamu belum berada di meja biliar")
+        return
+    end
+
+    local view = ctrl._views and ctrl._views[st.id]
+    if not view or type(view.Layout) ~= "function" then
+        notify("View meja biliar tidak ditemukan")
+        return
+    end
+
+    local layout = view:Layout()
+    local cueBall = findBallById(layout, 0)
+    if not cueBall or cueBall.pocketed then
+        notify("Cue ball tidak tersedia di meja")
+        return
+    end
+
+    local myGroup = nil
+    local mySeat = LocalPlayer:GetAttribute("PlayerSeat")
+    if type(st.seats) == "table" and type(st.groups) == "table" then
+        for idx, seat in ipairs(st.seats) do
+            if seat == mySeat then
+                myGroup = st.groups[idx]
+                break
+            end
+        end
+    end
+
+    local legalIds = {}
+    if rules and type(rules.LegalTargets) == "function" then
+        local okL, ids = pcall(rules.LegalTargets, st.mode, layout, myGroup)
+        if okL and type(ids) == "table" then
+            for _, id in ipairs(ids) do
+                legalIds[id] = true
+            end
+        end
+    else
+        for _, b in ipairs(layout) do
+            if b.id ~= 0 and not b.pocketed then
+                legalIds[b.id] = true
+            end
+        end
+    end
+
+    local pockets = cfg.Table and cfg.Table.Pockets or {}
+    local ballRadius = (cfg.Physics and cfg.Physics.BallRadius) or 0.14
+    local aim = ctrl._aim or {}
+    local testPower = (type(aim.power) == "number" and aim.power > 0.08) and aim.power or CONFIG.Billiard.DefaultTestPower
+    local spinX = aim.spinX or 0
+    local spinY = aim.spinY or 0
+
+    local candidateAngles = {}
+    for _, b in ipairs(layout) do
+        if b.id ~= 0 and not b.pocketed and legalIds[b.id] then
+            for _, p in ipairs(pockets) do
+                local toPocket = Vector2.new(p.x - b.x, p.y - b.y)
+                if toPocket.Magnitude > 0.05 then
+                    local dirToPocket = toPocket.Unit
+                    local ghost = Vector2.new(b.x, b.y) - dirToPocket * (ballRadius * 2.0)
+                    local baseAngle = math.atan2(ghost.Y - cueBall.y, ghost.X - cueBall.x)
+                    for delta = -0.07, 0.07, 0.0175 do
+                        table.insert(candidateAngles, baseAngle + delta)
+                    end
+                end
+            end
+        end
+    end
+
+    local bestAngle = nil
+    local bestScore = -math.huge
+    local bestTargetId = nil
+
+    for _, ang in ipairs(candidateAngles) do
+        local sim = simulateFullTrajectory(layout, view, ang, testPower, spinX, spinY)
+        if sim and sim.targetId and legalIds[sim.targetId] and sim.targetPocketed and not sim.cueScratch then
+            local score = 1000 - (#sim.objPoints * 2) - (#sim.cuePoints * 0.5)
+            if score > bestScore then
+                bestScore = score
+                bestAngle = ang
+                bestTargetId = sim.targetId
+            end
+        end
+    end
+
+    if not bestAngle then
+        notify("Tidak ditemukan jalur pot langsung (coba geser posisi / power)")
+        return
+    end
+
+    if ctrl._aim then
+        ctrl._aim.angle = bestAngle
+        if (ctrl._aim.power or 0) < 0.1 then
+            ctrl._aim.power = testPower
+        end
+    end
+
+    notify(string.format("Auto-Aim terkunci ke Bola #%d (Sudut %.1f°)", bestTargetId or 0, math.deg(bestAngle)))
+end
+
+local function stepBilliardGuide()
+    if not state.billiardGuide then
+        hideBilliardGuide()
+        setBilliardStatus("Status Biliar: Nonaktif")
+        return
+    end
+
+    if not initBilliardModules() then
+        hideBilliardGuide()
+        setBilliardStatus("Status Biliar: Menunggu modul meja biliar")
+        return
+    end
+
+    local ctrl = billiard.controller
+    local st = type(ctrl._myState) == "function" and ctrl:_myState() or nil
+    if not st or not st.id then
+        hideBilliardGuide()
+        setBilliardStatus("Status Biliar: Belum duduk di meja biliar")
+        return
+    end
+
+    local view = ctrl._views and ctrl._views[st.id]
+    if not view or type(view.Layout) ~= "function" then
+        hideBilliardGuide()
+        setBilliardStatus("Status Biliar: Menunggu view meja...")
+        return
+    end
+
+    if CONFIG.Billiard.HideDefaultGuide and type(view.HideGuide) == "function" then
+        pcall(view.HideGuide, view)
+    end
+
+    local aim = ctrl._aim or {}
+    local angle = aim.angle or 0
+    local rawPower = aim.power or 0
+    local effectivePower = (rawPower > 0.02) and rawPower or CONFIG.Billiard.DefaultTestPower
+    local spinX = aim.spinX or 0
+    local spinY = aim.spinY or 0
+
+    local layout = view:Layout()
+    local sim = simulateFullTrajectory(layout, view, angle, effectivePower, spinX, spinY)
+    if not sim then
+        hideBilliardGuide()
+        setBilliardStatus("Status Biliar: Menunggu bola siap...")
+        return
+    end
+
+    local thick = CONFIG.Billiard.LineThickness
+    renderPolyline3D(billiard.aimParts, sim.aimPoints, CONFIG.Billiard.AimLineColor, thick)
+
+    if CONFIG.Billiard.ShowObjectPath and #sim.objPoints >= 2 then
+        local objColor = sim.targetPocketed and CONFIG.Billiard.ObjectPotColor or CONFIG.Billiard.ObjectMissColor
+        renderPolyline3D(billiard.objParts, sim.objPoints, objColor, thick * 1.15)
+    else
+        hidePoolFrom(billiard.objParts, 1)
+    end
+
+    if CONFIG.Billiard.ShowCuePath and #sim.cuePoints >= 2 then
+        local cueColor = sim.cueScratch and Color3.fromRGB(255, 55, 55) or CONFIG.Billiard.CuePathColor
+        renderPolyline3D(billiard.cueParts, sim.cuePoints, cueColor, thick * 0.85)
+    else
+        hidePoolFrom(billiard.cueParts, 1)
+    end
+
+    local diam = sim.ballRadius * 2.02
+    if sim.ghostWorld then
+        local ring = getOrCreateRingPart("impactRing", diam, CONFIG.Billiard.AimLineColor)
+        ring.CFrame = CFrame.new(sim.ghostWorld) * CFrame.Angles(0, 0, math.rad(90))
+        ring.Transparency = 0.25
+    elseif billiard.impactRing then
+        billiard.impactRing.Transparency = 1
+    end
+
+    if sim.targetPocketed and #sim.objPoints >= 1 then
+        local lastObjPt = sim.objPoints[#sim.objPoints]
+        local pRing = getOrCreateRingPart("potRing", diam * 1.25, CONFIG.Billiard.ObjectPotColor)
+        pRing.CFrame = CFrame.new(lastObjPt) * CFrame.Angles(0, 0, math.rad(90))
+        pRing.Transparency = 0.15
+    elseif billiard.potRing then
+        billiard.potRing.Transparency = 1
+    end
+
+    local statusSummary = string.format(
+        "Power %d%% | Target: %s%s",
+        math.floor(effectivePower * 100 + 0.5),
+        sim.targetId and ("Bola #" .. tostring(sim.targetId)) or "Kosong",
+        sim.cueScratch and " [AWAS SCRATCH!]" or (sim.targetPocketed and " [POT / MASUK!]" or "")
+    )
+    setBilliardStatus("Status Biliar: " .. statusSummary)
+end
+
+billiard.stepBilliardGuide = stepBilliardGuide
+billiard.autoAimBestPocketShot = autoAimBestPocketShot
+billiard.hideBilliardGuide = hideBilliardGuide
+billiard.destroyBilliardGuide = destroyBilliardGuide
 end
 
 -- Auto use tool, infinite jump, anti-AFK
@@ -4923,6 +5449,7 @@ end))
 -- Loop utama (100 FPS Optimized)
 -- ---------------------------------------------------------------------------
 local chessStepTimer = 0
+local billiardStepTimer = 0
 
 track(RunService.RenderStepped:Connect(function(dt)
     if state.esp then
@@ -4946,6 +5473,13 @@ track(RunService.Heartbeat:Connect(function(dt)
         if chessStepTimer >= 0.10 then
             chessStepTimer = 0
             pcall(chess.stepChessAssistant)
+        end
+    end
+    if state.billiardGuide then
+        billiardStepTimer += dt
+        if billiardStepTimer >= 0.05 then
+            billiardStepTimer = 0
+            pcall(billiard.stepBilliardGuide)
         end
     end
     if state.speed then
@@ -4991,7 +5525,7 @@ end))
 local Window = Rayfield:CreateWindow({
     Name = "Script Alam Voice izin tampil",
     LoadingTitle = "Script Alam Voice izin tampil",
-    LoadingSubtitle = "Catalog Hub • Catur AI Grandmaster, Jaring & Gear, Combat, Teleport & Movement",
+    LoadingSubtitle = "Catalog Hub • Catur AI, Biliar 3D Guide, Jaring & Gear, Combat & Movement",
     ConfigurationSaving = { Enabled = false },
     KeySystem = false,
 })
@@ -5166,9 +5700,9 @@ AlamTab:CreateButton({
     end,
 })
 
--- ===========================================================================
 end
 
+-- ===========================================================================
 do
 -- CATALOG 2: CATUR AI GRANDMASTER (Guideline 3D/2D, Auto-Move & Engine Tuning)
 -- ===========================================================================
@@ -5327,11 +5861,105 @@ ChessTab:CreateButton({
     Callback = chess.dumpChessDebugInfo,
 })
 
--- ===========================================================================
 end
 
+-- ===========================================================================
 do
--- CATALOG 3: COMBAT & VISUAL (Aimbot & ESP dalam Satu Katalog Terstruktur)
+-- CATALOG 3: BILIAR 3D GUIDE & AUTO-AIM (8-Ball & 9-Ball Physics 240Hz)
+-- ===========================================================================
+local BilliardTab = Window:CreateTab("Catalog • Biliar Guide", 4483362458)
+
+BilliardTab:CreateSection("Status Meja Biliar")
+billiard.statusLabel = BilliardTab:CreateLabel("Status Biliar: Menunggu meja...")
+
+BilliardTab:CreateSection("Katalog 1 • Garis Bidik Panjang & Prediksi Fisika")
+
+addFeature(BilliardTab, {
+    name = "Billiard 3D Full Trajectory Guide (Jalur Penuh + Pantulan)",
+    flag = "JoytribeBilliardGuide",
+    default = true,
+    key = "F3",
+    get = function() return state.billiardGuide end,
+    set = function(value)
+        state.billiardGuide = value
+        if not value then
+            billiard.hideBilliardGuide()
+        end
+        return true
+    end,
+})
+
+BilliardTab:CreateToggle({
+    Name = "Tampilkan Jalur Bola Target (Hijau = Pot / Masuk Lubang)",
+    CurrentValue = CONFIG.Billiard.ShowObjectPath,
+    Flag = "JoytribeBilliardObjPath",
+    Callback = function(value)
+        CONFIG.Billiard.ShowObjectPath = value
+    end,
+})
+
+BilliardTab:CreateToggle({
+    Name = "Tampilkan Jalur Pantulan Cue Ball (Sesuai Power & Spin)",
+    CurrentValue = CONFIG.Billiard.ShowCuePath,
+    Flag = "JoytribeBilliardCuePath",
+    Callback = function(value)
+        CONFIG.Billiard.ShowCuePath = value
+    end,
+})
+
+BilliardTab:CreateToggle({
+    Name = "Sembunyikan Garis Strip Pendek Bawaan Game",
+    CurrentValue = CONFIG.Billiard.HideDefaultGuide,
+    Flag = "JoytribeBilliardHideDefault",
+    Callback = function(value)
+        CONFIG.Billiard.HideDefaultGuide = value
+    end,
+})
+
+BilliardTab:CreateSection("Katalog 2 • Auto-Aim & Kalibrasi")
+
+BilliardTab:CreateButton({
+    Name = "Auto-Aim ke Lubang Terbaik Sekarang (8-Ball / 9-Ball)",
+    Callback = billiard.autoAimBestPocketShot,
+})
+
+BilliardTab:CreateKeybind({
+    Name = "Keybind • Auto-Aim Lubang Biliar",
+    CurrentKeybind = "B",
+    HoldToInteract = false,
+    Flag = "JoytribeBilliardAutoAimKey",
+    Callback = billiard.autoAimBestPocketShot,
+})
+
+BilliardTab:CreateSlider({
+    Name = "Default Power Simulasi (Saat Belum Tarik Bar Tembak)",
+    Range = { 0.15, 1.00 },
+    Increment = 0.05,
+    Suffix = "",
+    CurrentValue = CONFIG.Billiard.DefaultTestPower,
+    Flag = "JoytribeBilliardDefPower",
+    Callback = function(value)
+        CONFIG.Billiard.DefaultTestPower = value
+    end,
+})
+
+BilliardTab:CreateSlider({
+    Name = "Panjang Maksimum Simulasi Lintasan",
+    Range = { 300, 1800 },
+    Increment = 100,
+    Suffix = " steps",
+    CurrentValue = CONFIG.Billiard.MaxSimSteps,
+    Flag = "JoytribeBilliardSteps",
+    Callback = function(value)
+        CONFIG.Billiard.MaxSimSteps = value
+    end,
+})
+
+end
+
+-- ===========================================================================
+do
+-- CATALOG 4: COMBAT & VISUAL (Aimbot & ESP dalam Satu Katalog Terstruktur)
 -- ===========================================================================
 local CombatTab = Window:CreateTab("Catalog • Combat & ESP", 4483362458)
 
@@ -5433,11 +6061,11 @@ CombatTab:CreateSlider({
     Callback = function(value) CONFIG.ESP.MaxDistance = value end,
 })
 
--- ===========================================================================
 end
 
+-- ===========================================================================
 do
--- CATALOG 4: TELEPORT & NAVIGASI (Pemain, Koordinat, Kursor & Waypoint)
+-- CATALOG 5: TELEPORT & NAVIGASI (Pemain, Koordinat, Kursor & Waypoint)
 -- ===========================================================================
 local TeleportTab = Window:CreateTab("Catalog • Teleport", 4483362458)
 
@@ -5530,11 +6158,7 @@ TeleportTab:CreateButton({
 TeleportTab:CreateButton({
     Name = "Kembali ke Posisi Waypoint Tersimpan",
     Callback = function()
-        if savedCFrame then
-            tpMod.teleportTo(savedCFrame)
-        else
-            notify("Belum ada posisi tersimpan")
-        end
+        tpMod.returnSavedCFrame()
     end,
 })
 
@@ -5549,11 +6173,11 @@ TeleportTab:CreateSlider({
 track(Players.PlayerAdded:Connect(function() task.defer(refreshPlayerDropdown) end))
 track(Players.PlayerRemoving:Connect(function() task.defer(refreshPlayerDropdown) end))
 
--- ===========================================================================
 end
 
+-- ===========================================================================
 do
--- CATALOG 5: MOVEMENT & TOOLS (Mobilitas Karakter & Utilitas Item)
+-- CATALOG 6: MOVEMENT & TOOLS (Mobilitas Karakter & Utilitas Item)
 -- ===========================================================================
 local MoveToolsTab = Window:CreateTab("Catalog • Movement & Tools", 4483362458)
 
@@ -5628,9 +6252,9 @@ addFeature(MoveToolsTab, { name = "Anti-AFK (Cegah Kick Idle)", flag = "Joytribe
     get = function() return state.antiAfk end,
     set = function(value) state.antiAfk = value end })
 
--- ---------------------------------------------------------------------------
 end
 
+-- ---------------------------------------------------------------------------
 -- Cleanup (eksekusi ulang)
 -- ---------------------------------------------------------------------------
 local function cleanup()
@@ -5638,7 +6262,6 @@ local function cleanup()
         pcall(function() connection:Disconnect() end)
     end
     table.clear(connections)
-    
 
     tpMod.cancel()
 
@@ -5647,6 +6270,7 @@ local function cleanup()
     state.autoCatchMinigame, state.freezeMovingTarget, state.autoClickGreenButton = false, false, false
     state.autoSell, state.gearBypass, state.antiSlip = false, false, false
     state.chessVisual, state.chessMiniBoard, state.chessAutoMove, state.chessAutoPromo = false, false, false, false
+    state.billiardGuide = false
 
     chess.thinking = false
     chess.cachedTableId = nil
@@ -5667,6 +6291,7 @@ local function cleanup()
 
     chess.destroyChessMarkers()
     chess.destroyMiniBoardGui()
+    billiard.destroyBilliardGuide()
     flyMod.destroyFlyObjects()
     spdMod.restoreSpeed()
     nocMod.restoreNoclip()
@@ -5680,4 +6305,4 @@ end
 
 env.JoytribeRayfieldCleanup = cleanup
 
-notify("Loaded (Super-GM 2800+ Chess AI v4: Zero-FPS-Drop Turbo + Master Book)")
+notify("Loaded (Catur AI 2800+ & Billiard 3D Trajectory Guide siap!)")
