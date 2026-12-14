@@ -78,16 +78,18 @@ local CONFIG = {
         LineColor = Color3.fromRGB(0, 235, 255),
     },
     Billiard = {
-        MaxSimSteps = 900,                 -- batas maksimal langkah simulasi (900 step @ 240Hz = 3.75 detik lintasan)
+        MaxSimTime = 8.0,                  -- batas maksimal waktu simulasi (detik, hingga seluruh bola berhenti)
+        SampleStep = 0.015,                -- resolusi waktu sampling kurva lintasan (detik)
         HideDefaultGuide = true,           -- sembunyikan strip putih pendek bawaan agar garis panjang terlihat jelas
+        ShowAllBalls = true,               -- tampilkan jalur pantulan SEMUA bola yang bergerak (Cheto / SpiderEngine style)
         ShowCuePath = true,                -- tampilkan jalur pantulan bola putih setelah tabrakan
-        ShowObjectPath = true,             -- tampilkan jalur penuh bola target (hijau jika masuk lubang)
-        LineThickness = 0.045,
-        AimLineColor = Color3.fromRGB(0, 230, 255),
-        CuePathColor = Color3.fromRGB(255, 210, 60),
-        ObjectMissColor = Color3.fromRGB(255, 115, 55),
+        ShowEndDots = true,                -- tampilkan lingkaran titik akhir di ujung lintasan tiap bola
+        LineThickness = 0.048,
+        AimLineColor = Color3.fromRGB(255, 255, 255),
+        CuePathColor = Color3.fromRGB(245, 243, 235),
         ObjectPotColor = Color3.fromRGB(50, 255, 110),
-        DefaultTestPower = 0.65,
+        ScratchColor = Color3.fromRGB(255, 50, 50),
+        DefaultTestPower = 0.75,
     },
 }
 
@@ -4826,7 +4828,7 @@ chess.stepChessAssistant = stepChessAssistant
 end
 
 -- ===========================================================================
--- Billiard 3D Full Trajectory Guide & Auto-Aim (Physics.Simulate 240Hz Exact)
+-- Billiard 3D Full Multi-Ball Trajectory Guide & Auto-Aim (Cheto / 8BP Style)
 -- ===========================================================================
 do
 billiard = {
@@ -4840,10 +4842,30 @@ billiard = {
     lastStatusText = "",
     guideFolder = nil,
     aimParts = {},
-    objParts = {},
-    cueParts = {},
-    impactRing = nil,
-    potRing = nil,
+    ballLinePools = {},
+    endDotPools = {},
+    pocketRingPools = {},
+    ghostRing = nil,
+    targetRing = nil,
+}
+
+local DEFAULT_BALL_COLORS = {
+    [0] = Color3.fromRGB(245, 243, 235),
+    [1] = Color3.fromRGB(250, 200, 20),
+    [2] = Color3.fromRGB(25, 95, 235),
+    [3] = Color3.fromRGB(225, 35, 35),
+    [4] = Color3.fromRGB(130, 55, 200),
+    [5] = Color3.fromRGB(255, 120, 25),
+    [6] = Color3.fromRGB(25, 165, 75),
+    [7] = Color3.fromRGB(165, 30, 40),
+    [8] = Color3.fromRGB(25, 25, 30),
+    [9] = Color3.fromRGB(250, 205, 35),
+    [10] = Color3.fromRGB(35, 115, 245),
+    [11] = Color3.fromRGB(235, 45, 45),
+    [12] = Color3.fromRGB(145, 65, 215),
+    [13] = Color3.fromRGB(255, 135, 35),
+    [14] = Color3.fromRGB(35, 185, 85),
+    [15] = Color3.fromRGB(185, 40, 50),
 }
 
 local function setBilliardStatus(text)
@@ -4912,6 +4934,21 @@ local function initBilliardModules()
     return false
 end
 
+local function getBallLineColor(ballId)
+    if ballId == 0 then
+        return CONFIG.Billiard.CuePathColor
+    end
+    local cfg = billiard.configMod
+    local colors = cfg and cfg.Colors
+    if type(colors) == "table" then
+        local c = colors[ballId] or colors[ballId - 8]
+        if typeof(c) == "Color3" then
+            return c
+        end
+    end
+    return DEFAULT_BALL_COLORS[ballId] or Color3.fromRGB(0, 230, 255)
+end
+
 local function ensureBilliardGuideFolder()
     if not billiard.guideFolder or not billiard.guideFolder.Parent then
         local folder = Instance.new("Folder")
@@ -4919,10 +4956,11 @@ local function ensureBilliardGuideFolder()
         folder.Parent = Workspace
         billiard.guideFolder = folder
         table.clear(billiard.aimParts)
-        table.clear(billiard.objParts)
-        table.clear(billiard.cueParts)
-        billiard.impactRing = nil
-        billiard.potRing = nil
+        table.clear(billiard.ballLinePools)
+        table.clear(billiard.endDotPools)
+        table.clear(billiard.pocketRingPools)
+        billiard.ghostRing = nil
+        billiard.targetRing = nil
     end
     return billiard.guideFolder
 end
@@ -4939,38 +4977,40 @@ local function getOrCreateSegmentPart(pool, idx, color, thickness)
         part.CanTouch = false
         part.CastShadow = false
         part.Material = Enum.Material.Neon
-        part.Transparency = 0.08
+        part.Transparency = 0.05
         part.Parent = folder
         pool[idx] = part
     end
     part.Color = color
-    part.Size = Vector3.new(thickness, thickness * 0.45, 1)
+    part.Size = Vector3.new(thickness, thickness * 0.4, 1)
     return part
 end
 
-local function getOrCreateRingPart(fieldName, diameter, color)
+local function getOrCreateDiscPart(existing, diameter, color, height)
     local folder = ensureBilliardGuideFolder()
-    local ring = billiard[fieldName]
-    if not ring or not ring.Parent then
-        ring = Instance.new("Part")
-        ring.Name = randomName()
-        ring.Shape = Enum.PartType.Cylinder
-        ring.Anchored = true
-        ring.CanCollide = false
-        ring.CanQuery = false
-        ring.CanTouch = false
-        ring.CastShadow = false
-        ring.Material = Enum.Material.Neon
-        ring.Transparency = 0.2
-        ring.Parent = folder
-        billiard[fieldName] = ring
+    local disc = existing
+    if not disc or not disc.Parent then
+        disc = Instance.new("Part")
+        disc.Name = randomName()
+        disc.Shape = Enum.PartType.Cylinder
+        disc.Anchored = true
+        disc.CanCollide = false
+        disc.CanQuery = false
+        disc.CanTouch = false
+        disc.CastShadow = false
+        disc.Material = Enum.Material.Neon
+        disc.Transparency = 0.1
+        disc.Parent = folder
     end
-    ring.Color = color
-    ring.Size = Vector3.new(0.035, diameter, diameter)
-    return ring
+    disc.Color = color
+    disc.Size = Vector3.new(height or 0.025, diameter, diameter)
+    return disc
 end
 
 local function hidePoolFrom(pool, startIdx)
+    if type(pool) ~= "table" then
+        return
+    end
     for i = startIdx, #pool do
         local p = pool[i]
         if p and p.Parent then
@@ -4981,59 +5021,62 @@ end
 
 local function hideBilliardGuide()
     hidePoolFrom(billiard.aimParts, 1)
-    hidePoolFrom(billiard.objParts, 1)
-    hidePoolFrom(billiard.cueParts, 1)
-    if billiard.impactRing and billiard.impactRing.Parent then
-        billiard.impactRing.Transparency = 1
+    for id = 0, 15 do
+        if billiard.ballLinePools[id] then
+            hidePoolFrom(billiard.ballLinePools[id], 1)
+        end
+        local dot = billiard.endDotPools[id]
+        if dot and dot.Parent then
+            dot.Transparency = 1
+        end
     end
-    if billiard.potRing and billiard.potRing.Parent then
-        billiard.potRing.Transparency = 1
+    for pIdx = 1, 6 do
+        local pr = billiard.pocketRingPools[pIdx]
+        if pr and pr.Parent then
+            pr.Transparency = 1
+        end
+    end
+    if billiard.ghostRing and billiard.ghostRing.Parent then
+        billiard.ghostRing.Transparency = 1
+    end
+    if billiard.targetRing and billiard.targetRing.Parent then
+        billiard.targetRing.Transparency = 1
     end
 end
 
 local function destroyBilliardGuide()
     table.clear(billiard.aimParts)
-    table.clear(billiard.objParts)
-    table.clear(billiard.cueParts)
-    billiard.impactRing = nil
-    billiard.potRing = nil
+    table.clear(billiard.ballLinePools)
+    table.clear(billiard.endDotPools)
+    table.clear(billiard.pocketRingPools)
+    billiard.ghostRing = nil
+    billiard.targetRing = nil
     if billiard.guideFolder then
         pcall(function() billiard.guideFolder:Destroy() end)
         billiard.guideFolder = nil
     end
 end
 
-local function cloneBallLayout(layout)
+local function clonePhysicsLayout(layout)
     local copy = {}
     if type(layout) ~= "table" then
         return copy
     end
-    for _, b in ipairs(layout) do
-        table.insert(copy, {
-            id = b.id,
-            x = b.x,
-            y = b.y,
-            vx = b.vx or 0,
-            vy = b.vy or 0,
-            wx = b.wx or 0,
-            wy = b.wy or 0,
-            wz = b.wz or 0,
-            pocketed = b.pocketed == true,
-        })
+    for i = 0, 15 do
+        local b = layout[i]
+        if type(b) == "table" and type(b.x) == "number" and type(b.y) == "number" then
+            copy[i] = { x = b.x, y = b.y }
+        end
     end
     return copy
 end
 
-local function findBallById(layout, id)
-    if type(layout) ~= "table" then
-        return nil
+local function tableToWorldPos(view, x, y, yLift)
+    local cf = view:ToWorld(x, y, yLift)
+    if typeof(cf) == "CFrame" then
+        return cf.Position
     end
-    for _, b in ipairs(layout) do
-        if b.id == id then
-            return b
-        end
-    end
-    return nil
+    return cf
 end
 
 local function renderPolyline3D(pool, points, color, thickness)
@@ -5041,47 +5084,49 @@ local function renderPolyline3D(pool, points, color, thickness)
     for i = 1, #points - 1 do
         local p1 = points[i]
         local p2 = points[i + 1]
-        local dist = (p2 - p1).Magnitude
+        local diff = p2 - p1
+        local dist = diff.Magnitude
         if dist > 0.015 then
             used += 1
             local seg = getOrCreateSegmentPart(pool, used, color, thickness)
-            seg.Size = Vector3.new(thickness, thickness * 0.45, dist)
+            seg.Size = Vector3.new(thickness, thickness * 0.4, dist)
             seg.CFrame = CFrame.lookAt((p1 + p2) * 0.5, p2)
-            seg.Transparency = 0.08
+            seg.Transparency = 0.05
         end
     end
     hidePoolFrom(pool, used + 1)
 end
 
--- Simulasi fisika penuh 240Hz sesuai Power % dan Spin dari controller saat ini
-local function simulateFullTrajectory(layout, view, angle, power, spinX, spinY)
+-- Simulasi fisika penuh 240Hz sesuai Power % & Spin -> ekstrak seluruh jalur bola (0..15)
+local function simulateFullTrajectory(layout, view, cueX, cueY, angle, power, spinX, spinY)
     local phys = billiard.physicsMod
     local cfg = billiard.configMod
     if not (phys and cfg and view) then
         return nil
     end
 
-    local cueBefore = findBallById(layout, 0)
-    if not cueBefore or cueBefore.pocketed then
-        return nil
+    local simLayout = clonePhysicsLayout(layout)
+    if not simLayout[0] then
+        simLayout[0] = { x = cueX, y = cueY }
+    else
+        simLayout[0].x = cueX
+        simLayout[0].y = cueY
     end
 
     local dirX = math.cos(angle)
     local dirY = math.sin(angle)
     local pwr = math.clamp(power or CONFIG.Billiard.DefaultTestPower, 0.02, 1)
 
-    -- Prediksi kontak pertama persis seperti client untuk mendeteksi bola target pertama
-    local hitPred = nil
+    -- 1. Prediksi kontak pertama untuk garis putih bidik & Ghost Ball
+    local pred = nil
     if type(phys.Predict) == "function" then
-        local okP, resP = pcall(phys.Predict, layout, dirX, dirY)
+        local okP, resP = pcall(phys.Predict, simLayout, cueX, cueY, dirX, dirY)
         if okP and type(resP) == "table" then
-            hitPred = resP
+            pred = resP
         end
     end
 
-    local targetId = hitPred and hitPred.targetId or nil
-    local simLayout = cloneBallLayout(layout)
-
+    -- 2. Simulasi penuh 240Hz seluruh meja
     local okSim, simResult = pcall(phys.Simulate, simLayout, {
         DirX = dirX,
         DirY = dirY,
@@ -5090,96 +5135,112 @@ local function simulateFullTrajectory(layout, view, angle, power, spinX, spinY)
         SpinY = spinY or 0,
     })
 
-    if not okSim or type(simResult) ~= "table" then
+    if not okSim or type(simResult) ~= "table" or type(simResult.Keys) ~= "table" then
         return nil
     end
 
-    local frames = simResult.Frames or {}
-    local pots = simResult.Pots or {}
-    local ballRadius = (cfg.Physics and cfg.Physics.BallRadius) or 0.14
-    local yLift = ballRadius + 0.015
+    local tracks = phys.Tracks(simResult)
+    local ballRadius = phys.Radius or (cfg.Table and cfg.Table.BallRadius) or 0.384
+    local yLift = ballRadius + 0.025
 
-    local cuePoints = {}
-    local objPoints = {}
-    local prevCue2D = Vector2.new(cueBefore.x, cueBefore.y)
-    table.insert(cuePoints, view:TableToWorld(prevCue2D.X, prevCue2D.Y, yLift))
-
-    local targetBefore = targetId and findBallById(layout, targetId) or nil
-    local prevObj2D = targetBefore and Vector2.new(targetBefore.x, targetBefore.y) or nil
-    if prevObj2D then
-        table.insert(objPoints, view:TableToWorld(prevObj2D.X, prevObj2D.Y, yLift))
+    -- Peta bola yang masuk lubang: potMap[ballId] = { pocket = pocketIdx, t = time }
+    local potMap = {}
+    for _, pot in ipairs(simResult.Pots or {}) do
+        if type(pot) == "table" and type(pot.Ball) == "number" then
+            potMap[pot.Ball] = {
+                pocket = pot.Pocket,
+                t = pot.T or simResult.Time or 0,
+            }
+        end
     end
 
-    local maxFrames = math.min(#frames, CONFIG.Billiard.MaxSimSteps or 900)
-    local sampleStride = 2
-    for fIdx = 1, maxFrames, sampleStride do
-        local frame = frames[fIdx]
-        if type(frame) == "table" then
-            local cPos = frame[0]
-            if type(cPos) == "table" and not cPos.pocketed then
-                local curC = Vector2.new(cPos.x, cPos.y)
-                if (curC - prevCue2D).Magnitude >= 0.025 then
-                    table.insert(cuePoints, view:TableToWorld(curC.X, curC.Y, yLift))
-                    prevCue2D = curC
+    local maxSimTime = math.min(simResult.Time or 0, CONFIG.Billiard.MaxSimTime or 8.0)
+    local dtStep = math.max(0.008, CONFIG.Billiard.SampleStep or 0.015)
+
+    local ballPaths = {}   -- ballPaths[ballId] = { Vector3, ... }
+    local ballEndPos = {}  -- ballEndPos[ballId] = Vector3
+
+    for ballId = 0, 15 do
+        local track = tracks[ballId]
+        local startBall = simLayout[ballId]
+        if track and #track > 0 and startBall then
+            local potInfo = potMap[ballId]
+            local endTime = potInfo and math.min(maxSimTime, potInfo.t) or maxSimTime
+            local pts = {}
+            local prev2D = Vector2.new(startBall.x, startBall.y)
+            table.insert(pts, tableToWorldPos(view, prev2D.X, prev2D.Y, yLift))
+
+            local kIdx = 1
+            local t = dtStep
+            while t <= endTime + 1e-4 do
+                local sampleT = math.min(t, endTime)
+                while track[kIdx + 1] and track[kIdx + 1][1] <= sampleT do
+                    kIdx += 1
+                    -- Tambahkan titik persis di momen benturan / pantulan cushion agar sudut pantulan tajam!
+                    local kBounce = track[kIdx]
+                    local bx, by = kBounce[2], kBounce[3]
+                    local b2D = Vector2.new(bx, by)
+                    if (b2D - prev2D).Magnitude >= 0.01 then
+                        table.insert(pts, tableToWorldPos(view, bx, by, yLift))
+                        prev2D = b2D
+                    end
                 end
+
+                local key = track[kIdx]
+                local px, py = phys.Position(key, sampleT)
+                local cur2D = Vector2.new(px, py)
+                if (cur2D - prev2D).Magnitude >= 0.035 then
+                    table.insert(pts, tableToWorldPos(view, px, py, yLift))
+                    prev2D = cur2D
+                end
+
+                if t >= endTime then
+                    break
+                end
+                t += dtStep
             end
 
-            if targetId and prevObj2D then
-                local tPos = frame[targetId]
-                if type(tPos) == "table" then
-                    local curT = Vector2.new(tPos.x, tPos.y)
-                    if (curT - prevObj2D).Magnitude >= 0.02 then
-                        table.insert(objPoints, view:TableToWorld(curT.X, curT.Y, yLift))
-                        prevObj2D = curT
-                    end
-                    if tPos.pocketed then
-                        break
-                    end
-                end
+            -- Jika masuk lubang, tarik garis terakhir sampai tepat ke mulut pocket
+            if potInfo and phys.Pockets and phys.Pockets[potInfo.pocket] then
+                local pData = phys.Pockets[potInfo.pocket]
+                local pocketWorld = tableToWorldPos(view, pData[1], pData[2], yLift)
+                table.insert(pts, pocketWorld)
+            end
+
+            if #pts >= 2 then
+                ballPaths[ballId] = pts
+                ballEndPos[ballId] = pts[#pts]
             end
         end
     end
 
-    local targetPocketed = false
-    local cueScratch = false
-    for _, pot in ipairs(pots) do
-        if pot.id == 0 then
-            cueScratch = true
-        elseif targetId and pot.id == targetId then
-            targetPocketed = true
-        end
-    end
-
-    local impactWorld = nil
+    local aimPoints = { tableToWorldPos(view, cueX, cueY, yLift) }
     local ghostWorld = nil
-    local aimPoints = {}
-    table.insert(aimPoints, view:TableToWorld(cueBefore.x, cueBefore.y, yLift))
+    local targetWorld = nil
+    local firstBallId = simResult.First or (pred and pred.Ball)
 
-    if hitPred and type(hitPred.hitX) == "number" and type(hitPred.hitY) == "number" then
-        ghostWorld = view:TableToWorld(hitPred.hitX, hitPred.hitY, yLift)
+    if pred and type(pred.X) == "number" and type(pred.Y) == "number" then
+        ghostWorld = tableToWorldPos(view, pred.X, pred.Y, yLift)
         table.insert(aimPoints, ghostWorld)
-        if targetBefore then
-            impactWorld = view:TableToWorld(targetBefore.x, targetBefore.y, yLift)
+        if pred.Ball and simLayout[pred.Ball] then
+            targetWorld = tableToWorldPos(view, simLayout[pred.Ball].x, simLayout[pred.Ball].y, yLift)
         end
-    elseif #cuePoints >= 2 then
-        table.insert(aimPoints, cuePoints[2])
     end
 
     return {
-        targetId = targetId,
-        targetPocketed = targetPocketed,
-        cueScratch = cueScratch,
-        pots = pots,
+        firstBallId = firstBallId,
+        potMap = potMap,
+        ballPaths = ballPaths,
+        ballEndPos = ballEndPos,
         aimPoints = aimPoints,
-        cuePoints = cuePoints,
-        objPoints = objPoints,
         ghostWorld = ghostWorld,
-        impactWorld = impactWorld,
+        targetWorld = targetWorld,
         ballRadius = ballRadius,
+        yLift = yLift,
     }
 end
 
--- Auto-Aim: memindai sudut 360 derajat (coarse + fine) untuk mencari tembakan sah yang mem-pot bola target tanpa scratch
+-- Auto-Aim: memindai semua bola sah & lubang meja menggunakan Physics.Simulate 240Hz
 local function autoAimBestPocketShot()
     if not initBilliardModules() then
         notify("Modul Biliar belum siap")
@@ -5187,8 +5248,7 @@ local function autoAimBestPocketShot()
     end
 
     local ctrl = billiard.controller
-    local rules = billiard.rulesMod
-    local cfg = billiard.configMod
+    local phys = billiard.physicsMod
     local st = type(ctrl._myState) == "function" and ctrl:_myState() or nil
     if not st or not st.id then
         notify("Kamu belum berada di meja biliar")
@@ -5202,57 +5262,42 @@ local function autoAimBestPocketShot()
     end
 
     local layout = view:Layout()
-    local cueBall = findBallById(layout, 0)
-    if not cueBall or cueBall.pocketed then
+    local aim = ctrl._aim or {}
+    local cueX = aim.cueX or (layout[0] and layout[0].x)
+    local cueY = aim.cueY or (layout[0] and layout[0].y)
+    if type(cueX) ~= "number" or type(cueY) ~= "number" then
         notify("Cue ball tidak tersedia di meja")
         return
     end
 
-    local myGroup = nil
-    local mySeat = LocalPlayer:GetAttribute("PlayerSeat")
-    if type(st.seats) == "table" and type(st.groups) == "table" then
-        for idx, seat in ipairs(st.seats) do
-            if seat == mySeat then
-                myGroup = st.groups[idx]
-                break
-            end
-        end
-    end
-
     local legalIds = {}
-    if rules and type(rules.LegalTargets) == "function" then
-        local okL, ids = pcall(rules.LegalTargets, st.mode, layout, myGroup)
-        if okL and type(ids) == "table" then
-            for _, id in ipairs(ids) do
+    for id = 1, 15 do
+        if layout[id] then
+            local okL, isLeg = pcall(ctrl._legal, ctrl, st, id)
+            if not okL or isLeg then
                 legalIds[id] = true
             end
         end
-    else
-        for _, b in ipairs(layout) do
-            if b.id ~= 0 and not b.pocketed then
-                legalIds[b.id] = true
-            end
-        end
     end
 
-    local pockets = cfg.Table and cfg.Table.Pockets or {}
-    local ballRadius = (cfg.Physics and cfg.Physics.BallRadius) or 0.14
-    local aim = ctrl._aim or {}
+    local pockets = phys.Pockets or {}
+    local ballRadius = phys.Radius or 0.384
     local testPower = (type(aim.power) == "number" and aim.power > 0.08) and aim.power or CONFIG.Billiard.DefaultTestPower
     local spinX = aim.spinX or 0
     local spinY = aim.spinY or 0
 
     local candidateAngles = {}
-    for _, b in ipairs(layout) do
-        if b.id ~= 0 and not b.pocketed and legalIds[b.id] then
-            for _, p in ipairs(pockets) do
-                local toPocket = Vector2.new(p.x - b.x, p.y - b.y)
+    for id = 1, 15 do
+        local b = layout[id]
+        if b and legalIds[id] then
+            for pIdx, p in ipairs(pockets) do
+                local toPocket = Vector2.new(p[1] - b.x, p[2] - b.y)
                 if toPocket.Magnitude > 0.05 then
                     local dirToPocket = toPocket.Unit
                     local ghost = Vector2.new(b.x, b.y) - dirToPocket * (ballRadius * 2.0)
-                    local baseAngle = math.atan2(ghost.Y - cueBall.y, ghost.X - cueBall.x)
-                    for delta = -0.07, 0.07, 0.0175 do
-                        table.insert(candidateAngles, baseAngle + delta)
+                    local baseAngle = math.atan2(ghost.Y - cueY, ghost.X - cueX)
+                    for delta = -0.06, 0.06, 0.015 do
+                        table.insert(candidateAngles, { angle = baseAngle + delta, pocket = pIdx })
                     end
                 end
             end
@@ -5260,17 +5305,36 @@ local function autoAimBestPocketShot()
     end
 
     local bestAngle = nil
+    local bestPocket = nil
     local bestScore = -math.huge
     local bestTargetId = nil
 
-    for _, ang in ipairs(candidateAngles) do
-        local sim = simulateFullTrajectory(layout, view, ang, testPower, spinX, spinY)
-        if sim and sim.targetId and legalIds[sim.targetId] and sim.targetPocketed and not sim.cueScratch then
-            local score = 1000 - (#sim.objPoints * 2) - (#sim.cuePoints * 0.5)
-            if score > bestScore then
-                bestScore = score
-                bestAngle = ang
-                bestTargetId = sim.targetId
+    for _, cand in ipairs(candidateAngles) do
+        local sim = simulateFullTrajectory(layout, view, cueX, cueY, cand.angle, testPower, spinX, spinY)
+        if sim and sim.firstBallId and legalIds[sim.firstBallId] and not sim.potMap[0] then
+            local pottedLegal = false
+            local pottedId = nil
+            local pottedPocket = nil
+            for pBallId, pInfo in pairs(sim.potMap) do
+                if legalIds[pBallId] then
+                    pottedLegal = true
+                    pottedId = pBallId
+                    pottedPocket = pInfo.pocket
+                elseif pBallId == 8 and st.Target ~= "Eight" then
+                    pottedLegal = false
+                    break
+                end
+            end
+
+            if pottedLegal then
+                local pathLen = sim.ballPaths[pottedId] and #sim.ballPaths[pottedId] or 50
+                local score = 1000 - pathLen
+                if score > bestScore then
+                    bestScore = score
+                    bestAngle = cand.angle
+                    bestTargetId = pottedId
+                    bestPocket = pottedPocket or cand.pocket
+                end
             end
         end
     end
@@ -5284,6 +5348,12 @@ local function autoAimBestPocketShot()
         ctrl._aim.angle = bestAngle
         if (ctrl._aim.power or 0) < 0.1 then
             ctrl._aim.power = testPower
+        end
+        if type(ctrl._mustCall) == "function" and ctrl:_mustCall(st) and bestPocket then
+            ctrl._aim.called = bestPocket
+        end
+        if type(ctrl._refreshAim) == "function" then
+            pcall(ctrl._refreshAim, ctrl)
         end
     end
 
@@ -5304,6 +5374,7 @@ local function stepBilliardGuide()
     end
 
     local ctrl = billiard.controller
+    local phys = billiard.physicsMod
     local st = type(ctrl._myState) == "function" and ctrl:_myState() or nil
     if not st or not st.id then
         hideBilliardGuide()
@@ -5322,15 +5393,39 @@ local function stepBilliardGuide()
         pcall(view.HideGuide, view)
     end
 
-    local aim = ctrl._aim or {}
-    local angle = aim.angle or 0
-    local rawPower = aim.power or 0
-    local effectivePower = (rawPower > 0.02) and rawPower or CONFIG.Billiard.DefaultTestPower
-    local spinX = aim.spinX or 0
-    local spinY = aim.spinY or 0
-
     local layout = view:Layout()
-    local sim = simulateFullTrajectory(layout, view, angle, effectivePower, spinX, spinY)
+    local aim = ctrl._aim
+    local remoteAim = ctrl._remoteAims and ctrl._remoteAims[st.id]
+
+    local cueX, cueY, angle, rawPower, spinX, spinY
+    if aim then
+        cueX = aim.cueX or (layout[0] and layout[0].x)
+        cueY = aim.cueY or (layout[0] and layout[0].y)
+        angle = aim.angle or 0
+        rawPower = aim.power or 0
+        spinX = aim.spinX or 0
+        spinY = aim.spinY or 0
+    elseif remoteAim then
+        cueX = remoteAim.x or (layout[0] and layout[0].x)
+        cueY = remoteAim.y or (layout[0] and layout[0].y)
+        angle = remoteAim.shownAngle or remoteAim.angle or 0
+        rawPower = remoteAim.shownPower or remoteAim.power or 0
+        spinX = 0
+        spinY = 0
+    else
+        hideBilliardGuide()
+        setBilliardStatus("Status Biliar: Menunggu giliran bidik...")
+        return
+    end
+
+    if type(cueX) ~= "number" or type(cueY) ~= "number" then
+        hideBilliardGuide()
+        setBilliardStatus("Status Biliar: Menunggu bola siap...")
+        return
+    end
+
+    local effectivePower = (rawPower > 0.02) and rawPower or CONFIG.Billiard.DefaultTestPower
+    local sim = simulateFullTrajectory(layout, view, cueX, cueY, angle, effectivePower, spinX, spinY)
     if not sim then
         hideBilliardGuide()
         setBilliardStatus("Status Biliar: Menunggu bola siap...")
@@ -5338,45 +5433,107 @@ local function stepBilliardGuide()
     end
 
     local thick = CONFIG.Billiard.LineThickness
+    local diam = sim.ballRadius * 2.02
+
+    -- 1. Garis Bidik Utama (Putih Neon dari Cue Ball ke titik kontak pertama)
     renderPolyline3D(billiard.aimParts, sim.aimPoints, CONFIG.Billiard.AimLineColor, thick)
 
-    if CONFIG.Billiard.ShowObjectPath and #sim.objPoints >= 2 then
-        local objColor = sim.targetPocketed and CONFIG.Billiard.ObjectPotColor or CONFIG.Billiard.ObjectMissColor
-        renderPolyline3D(billiard.objParts, sim.objPoints, objColor, thick * 1.15)
-    else
-        hidePoolFrom(billiard.objParts, 1)
-    end
-
-    if CONFIG.Billiard.ShowCuePath and #sim.cuePoints >= 2 then
-        local cueColor = sim.cueScratch and Color3.fromRGB(255, 55, 55) or CONFIG.Billiard.CuePathColor
-        renderPolyline3D(billiard.cueParts, sim.cuePoints, cueColor, thick * 0.85)
-    else
-        hidePoolFrom(billiard.cueParts, 1)
-    end
-
-    local diam = sim.ballRadius * 2.02
+    -- 2. Ghost Ball Circle di titik benturan & Target Ball Ring
     if sim.ghostWorld then
-        local ring = getOrCreateRingPart("impactRing", diam, CONFIG.Billiard.AimLineColor)
-        ring.CFrame = CFrame.new(sim.ghostWorld) * CFrame.Angles(0, 0, math.rad(90))
-        ring.Transparency = 0.25
-    elseif billiard.impactRing then
-        billiard.impactRing.Transparency = 1
+        billiard.ghostRing = getOrCreateDiscPart(billiard.ghostRing, diam, CONFIG.Billiard.AimLineColor, 0.02)
+        billiard.ghostRing.CFrame = CFrame.new(sim.ghostWorld) * CFrame.Angles(0, 0, math.rad(90))
+        billiard.ghostRing.Transparency = 0.25
+    elseif billiard.ghostRing then
+        billiard.ghostRing.Transparency = 1
     end
 
-    if sim.targetPocketed and #sim.objPoints >= 1 then
-        local lastObjPt = sim.objPoints[#sim.objPoints]
-        local pRing = getOrCreateRingPart("potRing", diam * 1.25, CONFIG.Billiard.ObjectPotColor)
-        pRing.CFrame = CFrame.new(lastObjPt) * CFrame.Angles(0, 0, math.rad(90))
-        pRing.Transparency = 0.15
-    elseif billiard.potRing then
-        billiard.potRing.Transparency = 1
+    if sim.targetWorld then
+        billiard.targetRing = getOrCreateDiscPart(billiard.targetRing, diam * 1.12, Color3.fromRGB(255, 255, 255), 0.02)
+        billiard.targetRing.CFrame = CFrame.new(sim.targetWorld) * CFrame.Angles(0, 0, math.rad(90))
+        billiard.targetRing.Transparency = 0.35
+    elseif billiard.targetRing then
+        billiard.targetRing.Transparency = 1
+    end
+
+    -- 3. Multi-Ball Full Trajectory Lines (Cheto / SpiderEngine Style: semua bola bergerak digambar sesuai warnanya)
+    local pottedCount = 0
+    local cueScratch = sim.potMap[0] ~= nil
+
+    for ballId = 0, 15 do
+        local pool = billiard.ballLinePools[ballId]
+        if not pool then
+            pool = {}
+            billiard.ballLinePools[ballId] = pool
+        end
+
+        local pts = sim.ballPaths[ballId]
+        local showThisBall = pts and #pts >= 2 and (
+            (ballId == 0 and CONFIG.Billiard.ShowCuePath)
+            or (ballId > 0 and (CONFIG.Billiard.ShowAllBalls or ballId == sim.firstBallId))
+        )
+
+        if showThisBall then
+            local lineColor = getBallLineColor(ballId)
+            if ballId == 0 and cueScratch then
+                lineColor = CONFIG.Billiard.ScratchColor
+            end
+            local lineThick = (ballId == sim.firstBallId) and (thick * 1.15) or (thick * 0.92)
+            renderPolyline3D(pool, pts, lineColor, lineThick)
+
+            -- Lingkaran titik akhir di ujung lintasan bola (seperti di screenshot Cheto / SpiderEngine)
+            if CONFIG.Billiard.ShowEndDots and sim.ballEndPos[ballId] then
+                local dotDiam = (sim.potMap[ballId] ~= nil) and (diam * 0.95) or (diam * 0.65)
+                local dot = getOrCreateDiscPart(billiard.endDotPools[ballId], dotDiam, lineColor, 0.025)
+                dot.CFrame = CFrame.new(sim.ballEndPos[ballId]) * CFrame.Angles(0, 0, math.rad(90))
+                dot.Transparency = 0.08
+                billiard.endDotPools[ballId] = dot
+            elseif billiard.endDotPools[ballId] then
+                billiard.endDotPools[ballId].Transparency = 1
+            end
+        else
+            hidePoolFrom(pool, 1)
+            if billiard.endDotPools[ballId] then
+                billiard.endDotPools[ballId].Transparency = 1
+            end
+        end
+
+        if ballId > 0 and sim.potMap[ballId] then
+            pottedCount += 1
+        end
+    end
+
+    -- 4. Highlight Cincin Lubang (Hijau jika ada bola masuk, Merah jika bola putih scratch)
+    local pocketHighlight = {}
+    for ballId, pInfo in pairs(sim.potMap) do
+        if type(pInfo.pocket) == "number" then
+            if ballId == 0 then
+                pocketHighlight[pInfo.pocket] = CONFIG.Billiard.ScratchColor
+            elseif not pocketHighlight[pInfo.pocket] then
+                pocketHighlight[pInfo.pocket] = CONFIG.Billiard.ObjectPotColor
+            end
+        end
+    end
+
+    for pIdx = 1, 6 do
+        local hColor = pocketHighlight[pIdx]
+        local pData = phys.Pockets and phys.Pockets[pIdx]
+        if hColor and pData then
+            local pWorld = tableToWorldPos(view, pData[1], pData[2], sim.yLift)
+            local pRing = getOrCreateDiscPart(billiard.pocketRingPools[pIdx], (pData[3] or 0.76) * 2.15, hColor, 0.03)
+            pRing.CFrame = CFrame.new(pWorld) * CFrame.Angles(0, 0, math.rad(90))
+            pRing.Transparency = 0.12
+            billiard.pocketRingPools[pIdx] = pRing
+        elseif billiard.pocketRingPools[pIdx] then
+            billiard.pocketRingPools[pIdx].Transparency = 1
+        end
     end
 
     local statusSummary = string.format(
-        "Power %d%% | Target: %s%s",
+        "Power %d%% | Target: %s | Masuk: %d%s",
         math.floor(effectivePower * 100 + 0.5),
-        sim.targetId and ("Bola #" .. tostring(sim.targetId)) or "Kosong",
-        sim.cueScratch and " [AWAS SCRATCH!]" or (sim.targetPocketed and " [POT / MASUK!]" or "")
+        sim.firstBallId and ("Bola #" .. tostring(sim.firstBallId)) or "Kosong",
+        pottedCount,
+        cueScratch and " [AWAS SCRATCH!]" or (pottedCount > 0 and " [POT!]" or "")
     )
     setBilliardStatus("Status Biliar: " .. statusSummary)
 end
@@ -5865,17 +6022,17 @@ end
 
 -- ===========================================================================
 do
--- CATALOG 3: BILIAR 3D GUIDE & AUTO-AIM (8-Ball & 9-Ball Physics 240Hz)
+-- CATALOG 3: BILIAR 3D MULTI-BALL TRAJECTORY GUIDE (Cheto / 8BP Style)
 -- ===========================================================================
 local BilliardTab = Window:CreateTab("Catalog • Biliar Guide", 4483362458)
 
 BilliardTab:CreateSection("Status Meja Biliar")
 billiard.statusLabel = BilliardTab:CreateLabel("Status Biliar: Menunggu meja...")
 
-BilliardTab:CreateSection("Katalog 1 • Garis Bidik Panjang & Prediksi Fisika")
+BilliardTab:CreateSection("Katalog 1 • Full Multi-Ball Trajectory (Cheto / SpiderEngine Style)")
 
 addFeature(BilliardTab, {
-    name = "Billiard 3D Full Trajectory Guide (Jalur Penuh + Pantulan)",
+    name = "Billiard Full Trajectory Line (Semua Bola + Pantulan)",
     flag = "JoytribeBilliardGuide",
     default = true,
     key = "F3",
@@ -5890,20 +6047,29 @@ addFeature(BilliardTab, {
 })
 
 BilliardTab:CreateToggle({
-    Name = "Tampilkan Jalur Bola Target (Hijau = Pot / Masuk Lubang)",
-    CurrentValue = CONFIG.Billiard.ShowObjectPath,
-    Flag = "JoytribeBilliardObjPath",
+    Name = "Mode Multi-Ball (Gambar Jalur Semua Bola yang Tersentuh / Break)",
+    CurrentValue = CONFIG.Billiard.ShowAllBalls,
+    Flag = "JoytribeBilliardAllBalls",
     Callback = function(value)
-        CONFIG.Billiard.ShowObjectPath = value
+        CONFIG.Billiard.ShowAllBalls = value
     end,
 })
 
 BilliardTab:CreateToggle({
-    Name = "Tampilkan Jalur Pantulan Cue Ball (Sesuai Power & Spin)",
+    Name = "Tampilkan Jalur Pantulan Cue Ball (Putih)",
     CurrentValue = CONFIG.Billiard.ShowCuePath,
     Flag = "JoytribeBilliardCuePath",
     Callback = function(value)
         CONFIG.Billiard.ShowCuePath = value
+    end,
+})
+
+BilliardTab:CreateToggle({
+    Name = "Tampilkan Titik Akhir & Highlight Lubang (Hijau = Pot, Merah = Scratch)",
+    CurrentValue = CONFIG.Billiard.ShowEndDots,
+    Flag = "JoytribeBilliardEndDots",
+    Callback = function(value)
+        CONFIG.Billiard.ShowEndDots = value
     end,
 })
 
@@ -5944,14 +6110,14 @@ BilliardTab:CreateSlider({
 })
 
 BilliardTab:CreateSlider({
-    Name = "Panjang Maksimum Simulasi Lintasan",
-    Range = { 300, 1800 },
-    Increment = 100,
-    Suffix = " steps",
-    CurrentValue = CONFIG.Billiard.MaxSimSteps,
-    Flag = "JoytribeBilliardSteps",
+    Name = "Durasi Maksimum Simulasi Lintasan",
+    Range = { 2.0, 15.0 },
+    Increment = 0.5,
+    Suffix = " s",
+    CurrentValue = CONFIG.Billiard.MaxSimTime,
+    Flag = "JoytribeBilliardMaxTime",
     Callback = function(value)
-        CONFIG.Billiard.MaxSimSteps = value
+        CONFIG.Billiard.MaxSimTime = value
     end,
 })
 
@@ -6305,4 +6471,4 @@ end
 
 env.JoytribeRayfieldCleanup = cleanup
 
-notify("Loaded (Catur AI 2800+ & Billiard 3D Trajectory Guide siap!)")
+notify("Loaded (Catur AI 2800+ & Billiard Multi-Ball Cheto Trajectory siap!)")
