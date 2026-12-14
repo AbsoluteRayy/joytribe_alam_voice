@@ -5693,8 +5693,7 @@ local function dumpBilliardDebugInfo()
         "Cloth: " .. tostring(cloth and cloth:GetFullName() or "nil"),
         "LastDebug: " .. tostring(billiard.lastDebugInfo),
     }
-    local out = table.concat(lines, "
-")
+    local out = table.concat(lines, "\n")
     if typeof(setclipboard) == "function" then
         setclipboard(out)
         notify("Debug Biliar tersalin ke Clipboard!")
