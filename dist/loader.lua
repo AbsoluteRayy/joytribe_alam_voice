@@ -98,7 +98,6 @@ local CONFIG = {
         DefaultTestPower = 0.75,
     },
 }
-}
 
 local AIM_KEYS = {
     E = Enum.KeyCode.E,
