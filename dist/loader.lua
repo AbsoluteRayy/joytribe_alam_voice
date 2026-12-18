@@ -98,6 +98,7 @@ local CONFIG = {
         DefaultTestPower = 0.75,
     },
 }
+}
 
 local AIM_KEYS = {
     E = Enum.KeyCode.E,
@@ -5208,7 +5209,7 @@ end
 -- Bangun indeks seluruh meja biliar di Workspace (mendukung berbagai struktur hierarki & nama part)
 local function getAllBilliardTables(forceRefresh)
     local now = os.clock()
-    if not forceRefresh and billiard.cachedTables and (now - billiard.lastTablesCacheAt) < 4.0 then
+    if not forceRefresh and billiard.cachedTables and #billiard.cachedTables > 0 and (now - billiard.lastTablesCacheAt) < 4.0 then
         return billiard.cachedTables
     end
     billiard.lastTablesCacheAt = now
@@ -5296,76 +5297,36 @@ local function isLocalActiveView(bView)
     return false
 end
 
--- Hitung jarak referensi dari karakter lokal dan fokus kamera ke permukaan kain meja (OBB Cloth)
-local function getTableReferenceDistance(cloth, playerPos, cam)
-    local dPlayer = math.huge
-    if playerPos and cloth and cloth.Parent then
-        dPlayer = distanceToClothSurface(cloth, playerPos)
-    end
-
-    local dCam = math.huge
-    if cam and cloth and cloth.Parent then
-        local dFocus = distanceToClothSurface(cloth, cam.Focus.Position)
-        local dPos = distanceToClothSurface(cloth, cam.CFrame.Position)
-        dCam = math.min(dFocus, dPos)
-    end
-
-    return dPlayer, dCam
-end
-
 -- Hook SeatPrompt (Table1..4/Seats/Spot1..2/SeatPrompt), pop-up Confirmation, dan UI MiniGames.Billiard
 local function ensureBilliardTriggerHooks()
     if billiard.triggerHooksInstalled then
         return
     end
-
-    local boundCount = 0
-    local boundPrompts = {}
-
-    local function lockPendingTable(tbl)
-        if not (tbl and tbl.Parent) then
-            return
-        end
-        billiard.pendingTable = tbl
-        billiard.lockedTable = tbl
-        billiard.activeTable = nil
-        billiard.activeView = nil
-        billiard.activeCloth = nil
-        billiard.cachedViewRef = nil
-        billiard.lastSimHash = nil
-    end
-
-    local function hookPrompt(tbl, prompt)
-        if not (prompt and prompt:IsA("ProximityPrompt")) or boundPrompts[prompt] then
-            return
-        end
-        boundPrompts[prompt] = true
-        boundCount = boundCount + 1
-        track(prompt.Triggered:Connect(function(plr)
-            if plr == LocalPlayer then
-                lockPendingTable(tbl)
-            end
-        end))
-    end
+    billiard.triggerHooksInstalled = true
 
     local function bindTablePrompts(tbl)
-        if not (tbl and tbl:IsA("Model")) then
+        if not tbl or not tbl:IsA("Model") then
             return
         end
         local seats = tbl:FindFirstChild("Seats")
         if not seats then
             return
         end
-        for _, desc in ipairs(seats:GetDescendants()) do
-            if desc:IsA("ProximityPrompt") then
-                hookPrompt(tbl, desc)
+        for _, spot in ipairs(seats:GetChildren()) do
+            local prompt = spot:FindFirstChild("SeatPrompt")
+            if prompt and prompt:IsA("ProximityPrompt") then
+                track(prompt.Triggered:Connect(function(plr)
+                    if plr == LocalPlayer then
+                        billiard.pendingTable = tbl
+                        billiard.lockedTable = tbl
+                        billiard.activeTable = nil
+                        billiard.activeView = nil
+                        billiard.activeCloth = nil
+                        billiard.lastSimHash = nil
+                    end
+                end))
             end
         end
-        track(seats.DescendantAdded:Connect(function(desc)
-            if desc:IsA("ProximityPrompt") then
-                hookPrompt(tbl, desc)
-            end
-        end))
     end
 
     local activities = Workspace:FindFirstChild("Activities")
@@ -5380,22 +5341,20 @@ local function ensureBilliardTriggerHooks()
 
     local overlays = PlayerGui:FindFirstChild("Overlays")
     local confirmFrame = overlays and overlays:FindFirstChild("Confirmation")
-    local confirmTextLabel = confirmFrame and confirmFrame:FindFirstChild("ConfirmationText")
-    if confirmFrame and not billiard.confirmHooksInstalled then
-        billiard.confirmHooksInstalled = true
+    if confirmFrame then
         for _, btnName in ipairs({ "Confirm", "Cancel" }) do
             local btn = confirmFrame:FindFirstChild(btnName)
             if btn and btn:IsA("GuiButton") then
                 track(btn.MouseButton1Click:Connect(function()
-                    local btnTxt = string.upper(btn.Text or "")
-                    local bodyTxt = string.upper((confirmTextLabel and confirmTextLabel:IsA("TextLabel") and confirmTextLabel.Text) or "")
-                    local isBilliardPrompt = string.find(bodyTxt, "LAWAN", 1, true)
-                        or string.find(bodyTxt, "LATIHAN", 1, true)
-                        or string.find(bodyTxt, "TUNGGU", 1, true)
-                        or string.find(btnTxt, "LATIHAN", 1, true)
-                        or string.find(btnTxt, "TUNGGU", 1, true)
-                    if isBilliardPrompt and billiard.pendingTable and billiard.pendingTable.Parent then
-                        lockPendingTable(billiard.pendingTable)
+                    local txt = string.upper(btn.Text or "")
+                    if string.find(txt, "LATIHAN", 1, true) or string.find(txt, "TUNGGU", 1, true) then
+                        if billiard.pendingTable and billiard.pendingTable.Parent then
+                            billiard.lockedTable = billiard.pendingTable
+                            billiard.activeTable = nil
+                            billiard.activeView = nil
+                            billiard.activeCloth = nil
+                            billiard.lastSimHash = nil
+                        end
                     end
                 end))
             end
@@ -5404,9 +5363,8 @@ local function ensureBilliardTriggerHooks()
 
     local mgGui = PlayerGui:FindFirstChild("MiniGames")
     local bGui = mgGui and mgGui:FindFirstChild("Billiard")
-    if bGui and bGui:IsA("GuiObject") and not billiard.uiHooksInstalled then
-        billiard.uiHooksInstalled = true
-        local function syncBilliardGuiState()
+    if bGui and bGui:IsA("GuiObject") then
+        track(bGui:GetPropertyChangedSignal("Visible"):Connect(function()
             if bGui.Visible then
                 if not billiard.lockedTable and billiard.pendingTable and billiard.pendingTable.Parent then
                     billiard.lockedTable = billiard.pendingTable
@@ -5420,13 +5378,7 @@ local function ensureBilliardTriggerHooks()
                 billiard.cachedViewRef = nil
                 billiard.lastSimHash = nil
             end
-        end
-        track(bGui:GetPropertyChangedSignal("Visible"):Connect(syncBilliardGuiState))
-        syncBilliardGuiState()
-    end
-
-    if boundCount > 0 and billiard.uiHooksInstalled then
-        billiard.triggerHooksInstalled = true
+        end))
     end
 end
 
@@ -5495,15 +5447,14 @@ local function findNearbyBilliardTableAndView()
     end
 
     local now = os.clock()
-    if now - billiard.lastTableScan < 0.5 then
+    if now - billiard.lastTableScan < 0.12 then
         return nil, nil, nil
     end
     billiard.lastTableScan = now
 
     local tables = getAllBilliardTables(false)
-    -- Jangan forceRefresh Workspace:GetDescendants() jika belum lewat cooldown 4 detik
-    if not tables or #tables == 0 then
-        return nil, nil, nil
+    if #tables == 0 then
+        tables = getAllBilliardTables(true)
     end
 
     -- Prioritas 1: Match TableId eksplisit dari Controller / Atribut Pemain
