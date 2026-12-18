@@ -6115,10 +6115,13 @@ local function stepBilliardGuide()
         end
     end
 
-    if rawPower <= 0.02 and billiard.cachedPowerPct and billiard.cachedPowerPct:IsA("TextLabel") then
+    if billiard.cachedPowerPct and billiard.cachedPowerPct:IsA("TextLabel") and billiard.cachedPowerPct.Visible then
         local pctNum = tonumber(string.match(billiard.cachedPowerPct.Text or "", "(%d+)"))
-        if pctNum and pctNum > 0 then
+        if pctNum and pctNum >= 0 and pctNum <= 100 then
             rawPower = math.clamp(pctNum / 100, 0, 1)
+            if sourceTag == "3DCue" then
+                sourceTag = "HUD"
+            end
         end
     end
     if spinX == 0 and spinY == 0 and billiard.cachedSpinDot and billiard.cachedSpinDot:IsA("GuiObject") then
