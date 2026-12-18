@@ -1,5 +1,5 @@
 --[[
-    Joytribe | Alam Voice Ijin Tampil (Rayfield) - Catalog Edition + Super-GM Chess Engine v4 + Billiard Physics Predictor (Ultra-Smooth 60+ FPS Edition v7)
+    Script Alam Voice izin tampil (Rayfield) - Catalog Edition + Super-GM Chess Engine v4 + Billiard Physics Predictor (Ultra-Smooth 60+ FPS Edition v7)
     Perbaikan Deteksi Meja & Optimasi Performa Biliar v7:
     - Multi-Point Table Detection (Cloth OBB / Planar Bounds + Raycast + Knit TableId + BilliardView Fallback):
       Mendeteksi meja secara instan baik saat karakter berdiri di dekat meja maupun saat kamera top-down aktif dan karakter tersembunyi/pindah.
@@ -129,7 +129,7 @@ end
 
 local function notify(text)
     pcall(function()
-        Rayfield:Notify({ Title = "Joytribe | Alam Voice Ijin Tampil", Content = text, Duration = 2.5 })
+        Rayfield:Notify({ Title = "Script Alam Voice izin tampil", Content = text, Duration = 2.5 })
     end)
 end
 
@@ -226,7 +226,7 @@ local state = {
     chessMiniBoard = true,
     chessAutoMove = false,
     chessAutoPromo = false,
-    billiardGuide = false,
+    billiardGuide = true,
 }
 
 -- ---------------------------------------------------------------------------
@@ -5208,7 +5208,7 @@ end
 -- Bangun indeks seluruh meja biliar di Workspace (mendukung berbagai struktur hierarki & nama part)
 local function getAllBilliardTables(forceRefresh)
     local now = os.clock()
-    if not forceRefresh and billiard.cachedTables and #billiard.cachedTables > 0 and (now - billiard.lastTablesCacheAt) < 4.0 then
+    if not forceRefresh and billiard.cachedTables and (now - billiard.lastTablesCacheAt) < 4.0 then
         return billiard.cachedTables
     end
     billiard.lastTablesCacheAt = now
@@ -5296,36 +5296,76 @@ local function isLocalActiveView(bView)
     return false
 end
 
+-- Hitung jarak referensi dari karakter lokal dan fokus kamera ke permukaan kain meja (OBB Cloth)
+local function getTableReferenceDistance(cloth, playerPos, cam)
+    local dPlayer = math.huge
+    if playerPos and cloth and cloth.Parent then
+        dPlayer = distanceToClothSurface(cloth, playerPos)
+    end
+
+    local dCam = math.huge
+    if cam and cloth and cloth.Parent then
+        local dFocus = distanceToClothSurface(cloth, cam.Focus.Position)
+        local dPos = distanceToClothSurface(cloth, cam.CFrame.Position)
+        dCam = math.min(dFocus, dPos)
+    end
+
+    return dPlayer, dCam
+end
+
 -- Hook SeatPrompt (Table1..4/Seats/Spot1..2/SeatPrompt), pop-up Confirmation, dan UI MiniGames.Billiard
 local function ensureBilliardTriggerHooks()
     if billiard.triggerHooksInstalled then
         return
     end
-    billiard.triggerHooksInstalled = true
+
+    local boundCount = 0
+    local boundPrompts = {}
+
+    local function lockPendingTable(tbl)
+        if not (tbl and tbl.Parent) then
+            return
+        end
+        billiard.pendingTable = tbl
+        billiard.lockedTable = tbl
+        billiard.activeTable = nil
+        billiard.activeView = nil
+        billiard.activeCloth = nil
+        billiard.cachedViewRef = nil
+        billiard.lastSimHash = nil
+    end
+
+    local function hookPrompt(tbl, prompt)
+        if not (prompt and prompt:IsA("ProximityPrompt")) or boundPrompts[prompt] then
+            return
+        end
+        boundPrompts[prompt] = true
+        boundCount = boundCount + 1
+        track(prompt.Triggered:Connect(function(plr)
+            if plr == LocalPlayer then
+                lockPendingTable(tbl)
+            end
+        end))
+    end
 
     local function bindTablePrompts(tbl)
-        if not tbl or not tbl:IsA("Model") then
+        if not (tbl and tbl:IsA("Model")) then
             return
         end
         local seats = tbl:FindFirstChild("Seats")
         if not seats then
             return
         end
-        for _, spot in ipairs(seats:GetChildren()) do
-            local prompt = spot:FindFirstChild("SeatPrompt")
-            if prompt and prompt:IsA("ProximityPrompt") then
-                track(prompt.Triggered:Connect(function(plr)
-                    if plr == LocalPlayer then
-                        billiard.pendingTable = tbl
-                        billiard.lockedTable = tbl
-                        billiard.activeTable = nil
-                        billiard.activeView = nil
-                        billiard.activeCloth = nil
-                        billiard.lastSimHash = nil
-                    end
-                end))
+        for _, desc in ipairs(seats:GetDescendants()) do
+            if desc:IsA("ProximityPrompt") then
+                hookPrompt(tbl, desc)
             end
         end
+        track(seats.DescendantAdded:Connect(function(desc)
+            if desc:IsA("ProximityPrompt") then
+                hookPrompt(tbl, desc)
+            end
+        end))
     end
 
     local activities = Workspace:FindFirstChild("Activities")
@@ -5340,20 +5380,22 @@ local function ensureBilliardTriggerHooks()
 
     local overlays = PlayerGui:FindFirstChild("Overlays")
     local confirmFrame = overlays and overlays:FindFirstChild("Confirmation")
-    if confirmFrame then
+    local confirmTextLabel = confirmFrame and confirmFrame:FindFirstChild("ConfirmationText")
+    if confirmFrame and not billiard.confirmHooksInstalled then
+        billiard.confirmHooksInstalled = true
         for _, btnName in ipairs({ "Confirm", "Cancel" }) do
             local btn = confirmFrame:FindFirstChild(btnName)
             if btn and btn:IsA("GuiButton") then
                 track(btn.MouseButton1Click:Connect(function()
-                    local txt = string.upper(btn.Text or "")
-                    if string.find(txt, "LATIHAN", 1, true) or string.find(txt, "TUNGGU", 1, true) then
-                        if billiard.pendingTable and billiard.pendingTable.Parent then
-                            billiard.lockedTable = billiard.pendingTable
-                            billiard.activeTable = nil
-                            billiard.activeView = nil
-                            billiard.activeCloth = nil
-                            billiard.lastSimHash = nil
-                        end
+                    local btnTxt = string.upper(btn.Text or "")
+                    local bodyTxt = string.upper((confirmTextLabel and confirmTextLabel:IsA("TextLabel") and confirmTextLabel.Text) or "")
+                    local isBilliardPrompt = string.find(bodyTxt, "LAWAN", 1, true)
+                        or string.find(bodyTxt, "LATIHAN", 1, true)
+                        or string.find(bodyTxt, "TUNGGU", 1, true)
+                        or string.find(btnTxt, "LATIHAN", 1, true)
+                        or string.find(btnTxt, "TUNGGU", 1, true)
+                    if isBilliardPrompt and billiard.pendingTable and billiard.pendingTable.Parent then
+                        lockPendingTable(billiard.pendingTable)
                     end
                 end))
             end
@@ -5362,8 +5404,9 @@ local function ensureBilliardTriggerHooks()
 
     local mgGui = PlayerGui:FindFirstChild("MiniGames")
     local bGui = mgGui and mgGui:FindFirstChild("Billiard")
-    if bGui and bGui:IsA("GuiObject") then
-        track(bGui:GetPropertyChangedSignal("Visible"):Connect(function()
+    if bGui and bGui:IsA("GuiObject") and not billiard.uiHooksInstalled then
+        billiard.uiHooksInstalled = true
+        local function syncBilliardGuiState()
             if bGui.Visible then
                 if not billiard.lockedTable and billiard.pendingTable and billiard.pendingTable.Parent then
                     billiard.lockedTable = billiard.pendingTable
@@ -5377,7 +5420,13 @@ local function ensureBilliardTriggerHooks()
                 billiard.cachedViewRef = nil
                 billiard.lastSimHash = nil
             end
-        end))
+        end
+        track(bGui:GetPropertyChangedSignal("Visible"):Connect(syncBilliardGuiState))
+        syncBilliardGuiState()
+    end
+
+    if boundCount > 0 and billiard.uiHooksInstalled then
+        billiard.triggerHooksInstalled = true
     end
 end
 
@@ -5446,14 +5495,15 @@ local function findNearbyBilliardTableAndView()
     end
 
     local now = os.clock()
-    if now - billiard.lastTableScan < 0.12 then
+    if now - billiard.lastTableScan < 0.5 then
         return nil, nil, nil
     end
     billiard.lastTableScan = now
 
     local tables = getAllBilliardTables(false)
-    if #tables == 0 then
-        tables = getAllBilliardTables(true)
+    -- Jangan forceRefresh Workspace:GetDescendants() jika belum lewat cooldown 4 detik
+    if not tables or #tables == 0 then
+        return nil, nil, nil
     end
 
     -- Prioritas 1: Match TableId eksplisit dari Controller / Atribut Pemain
@@ -6291,6 +6341,7 @@ local function stepBilliardGuide()
     setBilliardStatus("Status Biliar (" .. tbl.Name .. "): " .. statusSummary)
 end
 
+pcall(ensureBilliardTriggerHooks)
 billiard.stepBilliardGuide = stepBilliardGuide
 billiard.autoAimBestPocketShot = autoAimBestPocketShot
 billiard.dumpBilliardDebugInfo = dumpBilliardDebugInfo
@@ -6431,12 +6482,12 @@ track(RunService.Heartbeat:Connect(function(dt)
 end))
 
 -- ---------------------------------------------------------------------------
--- UI Rayfield (Catalog Layout - Joytribe | Alam Voice Ijin Tampil)
+-- UI Rayfield (Catalog Layout - Script Alam Voice izin tampil)
 -- ---------------------------------------------------------------------------
 local Window = Rayfield:CreateWindow({
-    Name = "Joytribe | Alam Voice Ijin Tampil",
-    LoadingTitle = "Joytribe | Alam Voice Ijin Tampil",
-    LoadingSubtitle = "Catalog Hub • Alam Voice, Catur AI, Biliar 3D, Combat & Movement",
+    Name = "Script Alam Voice izin tampil",
+    LoadingTitle = "Script Alam Voice izin tampil",
+    LoadingSubtitle = "Catalog Hub • Catur AI, Biliar 3D Guide, Jaring & Gear, Combat & Movement",
     ConfigurationSaving = { Enabled = false },
     KeySystem = false,
 })
@@ -6472,17 +6523,17 @@ end
 
 -- ===========================================================================
 do
--- CATALOG 1: ALAM VOICE
+-- CATALOG 1: ALAM VOICE (Minigame Jaring, Auto-Sell, Gear & Anti-Slip)
 -- ===========================================================================
 local AlamTab = Window:CreateTab("Catalog • Alam Voice", 4483362458)
 
-AlamTab:CreateSection("Status")
-avMod.avState.statusLabel = AlamTab:CreateLabel("Status: Menunggu UI Capture")
+AlamTab:CreateSection("Status & Monitoring")
+avMod.avState.statusLabel = AlamTab:CreateLabel("Status: Menunggu UI 'Catch / Capture the ...'")
 
-AlamTab:CreateSection("1 • Minigame Jaring")
+AlamTab:CreateSection("Katalog 1 • Minigame Jaring & Capture")
 
 addFeature(AlamTab, {
-    name = "Auto Catch Instant",
+    name = "Auto-Catch Instan Saat 'Catch / Capture the ...' Muncul",
     flag = "JoytribeAutoCatchMinigame",
     default = false,
     get = function() return state.autoCatchMinigame end,
@@ -6493,7 +6544,7 @@ addFeature(AlamTab, {
 })
 
 addFeature(AlamTab, {
-    name = "Freeze Hewan",
+    name = "Freeze Hewan (Hentikan Gerakan Kesana-Kemari)",
     flag = "JoytribeFreezeTarget",
     default = false,
     get = function() return state.freezeMovingTarget end,
@@ -6504,7 +6555,7 @@ addFeature(AlamTab, {
 })
 
 addFeature(AlamTab, {
-    name = "Auto Klik Jaring (AFK)",
+    name = "Auto-Klik Tombol Kotak Hijau Jaring (AFK Farm)",
     flag = "JoytribeAutoGreenBtn",
     default = false,
     get = function() return state.autoClickGreenButton end,
@@ -6515,7 +6566,7 @@ addFeature(AlamTab, {
 })
 
 AlamTab:CreateSlider({
-    Name = "Kecepatan Klik",
+    Name = "Kecepatan Klik Minigame Capture",
     Range = { 0.01, 0.20 },
     Increment = 0.01,
     Suffix = " s",
@@ -6526,10 +6577,10 @@ AlamTab:CreateSlider({
     end,
 })
 
-AlamTab:CreateSection("2 • Auto-Sell Hewan")
+AlamTab:CreateSection("Katalog 2 • Ekonomi & Auto-Sell Hewan")
 
 addFeature(AlamTab, {
-    name = "Auto Sell Hewan",
+    name = "Auto Sell Semua Hewan (Otomatis Berkala)",
     flag = "JoytribeAutoSell",
     get = function() return state.autoSell end,
     set = function(value)
@@ -6542,7 +6593,7 @@ addFeature(AlamTab, {
 })
 
 AlamTab:CreateSlider({
-    Name = "Interval Auto Sell",
+    Name = "Interval Auto-Sell Hewan",
     Range = { 1, 30 },
     Increment = 1,
     Suffix = " s",
@@ -6554,16 +6605,16 @@ AlamTab:CreateSlider({
 })
 
 AlamTab:CreateButton({
-    Name = "Jual Semua Hewan (1x)",
+    Name = "Jual Semua Hewan Sekarang (1x Remote)",
     Callback = function()
         avMod.sellAllAnimalsRemote(false)
     end,
 })
 
-AlamTab:CreateSection("3 • Gear & Anti-Slip")
+AlamTab:CreateSection("Katalog 3 • Gear & Perlindungan (Pisang / Snowball)")
 
 addFeature(AlamTab, {
-    name = "No Cooldown Gear",
+    name = "Bypass Cooldown Gear (Pisang & Snowball)",
     flag = "JoytribeGearBypass",
     get = function() return state.gearBypass end,
     set = avMod.setGearBypass,
@@ -6582,7 +6633,7 @@ AlamTab:CreateSlider({
 })
 
 AlamTab:CreateToggle({
-    Name = "Snowball Tetap di Tangan",
+    Name = "Snowball Selalu Muncul di Tangan",
     CurrentValue = CONFIG.AlamVoice.KeepSnowballInHand,
     Flag = "JoytribeKeepSnowball",
     Callback = function(value)
@@ -6591,16 +6642,16 @@ AlamTab:CreateToggle({
 })
 
 addFeature(AlamTab, {
-    name = "Anti-Slip Pisang",
+    name = "Anti-Slip (Kebal Terpeleset Kulit Pisang)",
     flag = "JoytribeAntiSlip",
     get = function() return state.antiSlip end,
     set = avMod.setAntiSlip,
 })
 
-AlamTab:CreateSection("4 • Diagnostik")
+AlamTab:CreateSection("Katalog 4 • Diagnostik Alam Voice")
 
 AlamTab:CreateButton({
-    Name = "Dump GUI & Remote",
+    Name = "Dump GUI Capture & Remote ke Clipboard",
     Callback = function()
         local ok, msg = avMod.dumpNetAndGuiStructure()
         Rayfield:Notify({
@@ -6615,17 +6666,17 @@ end
 
 -- ===========================================================================
 do
--- CATALOG 2: CATUR AI
+-- CATALOG 2: CATUR AI GRANDMASTER (Guideline 3D/2D, Auto-Move & Engine Tuning)
 -- ===========================================================================
 local ChessTab = Window:CreateTab("Catalog • Catur AI", 4483362458)
 
-ChessTab:CreateSection("Status")
+ChessTab:CreateSection("Status Meja & Engine")
 chess.statusLabel = ChessTab:CreateLabel("Status Catur: Belum aktif")
 
-ChessTab:CreateSection("1 • Guideline Papan")
+ChessTab:CreateSection("Katalog 1 • Visual & Guideline Papan")
 
 addFeature(ChessTab, {
-    name = "3D Blue Guideline",
+    name = "Chess 3D Blue Guideline (Kotak & Garis Biru di Papan)",
     flag = "JoytribeChessVisual",
     default = false,
     key = "F4",
@@ -6640,7 +6691,7 @@ addFeature(ChessTab, {
 })
 
 addFeature(ChessTab, {
-    name = "2D Mini-Board HUD",
+    name = "Tampilkan 2D Mini-Board Guideline (HUD Samping)",
     flag = "JoytribeChessMiniBoard",
     default = true,
     get = function() return state.chessMiniBoard end,
@@ -6654,10 +6705,10 @@ addFeature(ChessTab, {
     end,
 })
 
-ChessTab:CreateSection("2 • Otomasi Langkah")
+ChessTab:CreateSection("Katalog 2 • Otomasi Langkah & Promosi")
 
 addFeature(ChessTab, {
-    name = "Auto-Move Catur",
+    name = "Auto-Move Catur (Jalan Otomatis Saat Giliranmu)",
     flag = "JoytribeChessAutoMove",
     default = false,
     get = function() return state.chessAutoMove end,
@@ -6668,7 +6719,7 @@ addFeature(ChessTab, {
 })
 
 addFeature(ChessTab, {
-    name = "Auto-Promosi Terbaik",
+    name = "Auto-Pilih Promosi Terbaik (RATU / KUDA)",
     flag = "JoytribeChessAutoPromo",
     default = false,
     get = function() return state.chessAutoPromo end,
@@ -6679,7 +6730,7 @@ addFeature(ChessTab, {
 })
 
 ChessTab:CreateButton({
-    Name = "Jalan Langkah Terbaik (1x)",
+    Name = "Jalankan Langkah Terbaik Sekarang (1x)",
     Callback = function()
         if not chess.initChessModules() then
             notify("Modul Catur Alam Voice belum siap")
@@ -6709,10 +6760,10 @@ ChessTab:CreateButton({
     end,
 })
 
-ChessTab:CreateSection("3 • Setting AI")
+ChessTab:CreateSection("Katalog 3 • Gaya Pembukaan & Parameter Engine")
 
 ChessTab:CreateDropdown({
-    Name = "Gaya Pembukaan",
+    Name = "Repertoar Pembukaan (2800+ ELO)",
     Options = { "Solid / Master (2800+)", "Positional / Catalan", "Sharp / Tactical", "Off (Pure Engine)" },
     CurrentOption = { CONFIG.Chess.OpeningStyle },
     MultipleOptions = false,
@@ -6727,7 +6778,7 @@ ChessTab:CreateDropdown({
 })
 
 ChessTab:CreateSlider({
-    Name = "Kedalaman AI (Depth)",
+    Name = "Kedalaman Berpikir AI (Depth)",
     Range = { 3, 9 },
     Increment = 1,
     Suffix = " ply",
@@ -6740,7 +6791,7 @@ ChessTab:CreateSlider({
 })
 
 ChessTab:CreateSlider({
-    Name = "Waktu Berpikir AI",
+    Name = "Waktu Berpikir Maksimal AI (Think Time)",
     Range = { 0.1, 1.5 },
     Increment = 0.05,
     Suffix = " s",
@@ -6753,7 +6804,7 @@ ChessTab:CreateSlider({
 })
 
 ChessTab:CreateSlider({
-    Name = "Jeda Auto-Move",
+    Name = "Jeda Auto-Move (Humanizer)",
     Range = { 0.05, 1.5 },
     Increment = 0.05,
     Suffix = " s",
@@ -6765,7 +6816,7 @@ ChessTab:CreateSlider({
 })
 
 ChessTab:CreateButton({
-    Name = "Dump Debug Catur",
+    Name = "Dump Debug Meja Catur ke Clipboard",
     Callback = chess.dumpChessDebugInfo,
 })
 
@@ -6773,30 +6824,25 @@ end
 
 -- ===========================================================================
 do
--- CATALOG 3: BILIAR 3D
+-- CATALOG 3: BILLIARD 3D FULL TRAJECTORY GUIDE & AUTO-AIM
 -- ===========================================================================
 local BilliardTab = Window:CreateTab("Catalog • Biliar 3D", 4483362458)
 
-BilliardTab:CreateSection("Status")
-billiard.statusLabel = BilliardTab:CreateLabel("Status Biliar: Nonaktif (OFF)")
+BilliardTab:CreateSection("Status Meja & Prediksi Fisika")
+billiard.statusLabel = BilliardTab:CreateLabel("Status Biliar: Menunggu meja terdekat...")
 
-BilliardTab:CreateSection("1 • Garis Pantulan")
+BilliardTab:CreateSection("Katalog 1 • Garis Pantulan Penuh (Proximity Locked)")
 
 addFeature(BilliardTab, {
-    name = "Billiard 3D Guide",
+    name = "Billiard 3D Full Trajectory Guide (Hanya Meja Dekat Karakter)",
     flag = "JoytribeBilliardGuide",
-    default = false,
+    default = true,
     key = "F3",
     get = function() return state.billiardGuide end,
     set = function(value)
         state.billiardGuide = value
         if not value then
             billiard.hideBilliardGuide()
-            billiard.activeTable = nil
-            billiard.activeView = nil
-            billiard.activeCloth = nil
-            billiard.cachedViewRef = nil
-            billiard.lastSimHash = nil
         else
             billiard.lastSimHash = nil
         end
@@ -6805,7 +6851,7 @@ addFeature(BilliardTab, {
 })
 
 BilliardTab:CreateSlider({
-    Name = "Radius Deteksi Meja",
+    Name = "Radius Deteksi Meja Dekat Karakter",
     Range = { 14, 60 },
     Increment = 2,
     Suffix = " studs",
@@ -6819,7 +6865,7 @@ BilliardTab:CreateSlider({
 })
 
 BilliardTab:CreateToggle({
-    Name = "Sembunyikan Garis Bawaan",
+    Name = "Sembunyikan Garis Strip Pendek Bawaan Game",
     CurrentValue = CONFIG.Billiard.HideDefaultGuide,
     Flag = "JoytribeBilliardHideDefault",
     Callback = function(value)
@@ -6828,7 +6874,7 @@ BilliardTab:CreateToggle({
 })
 
 BilliardTab:CreateToggle({
-    Name = "Jalur Semua Bola",
+    Name = "Tampilkan Jalur Pantulan Semua Bola (Multi-Ball Cheto)",
     CurrentValue = CONFIG.Billiard.ShowAllBalls,
     Flag = "JoytribeBilliardShowAllBalls",
     Callback = function(value)
@@ -6838,7 +6884,7 @@ BilliardTab:CreateToggle({
 })
 
 BilliardTab:CreateToggle({
-    Name = "Jalur Bola Putih",
+    Name = "Tampilkan Jalur Pantulan Bola Putih (Cue Path)",
     CurrentValue = CONFIG.Billiard.ShowCuePath,
     Flag = "JoytribeBilliardShowCuePath",
     Callback = function(value)
@@ -6848,7 +6894,7 @@ BilliardTab:CreateToggle({
 })
 
 BilliardTab:CreateToggle({
-    Name = "Titik Akhir Bola",
+    Name = "Tampilkan Titik Lingkaran Akhir Tiap Bola",
     CurrentValue = CONFIG.Billiard.ShowEndDots,
     Flag = "JoytribeBilliardShowEndDots",
     Callback = function(value)
@@ -6857,15 +6903,15 @@ BilliardTab:CreateToggle({
     end,
 })
 
-BilliardTab:CreateSection("2 • Auto-Aim & Kalibrasi")
+BilliardTab:CreateSection("Katalog 2 • Auto-Aim & Kalibrasi Garis")
 
 BilliardTab:CreateButton({
-    Name = "Auto-Aim Pot Terbaik (1x)",
+    Name = "Auto-Aim Pukulan Pot Terbaik Sekarang (1x)",
     Callback = billiard.autoAimBestPocketShot,
 })
 
 BilliardTab:CreateSlider({
-    Name = "Maks Bola Dirender",
+    Name = "Maksimal Bola Pantulan Dirender (Anti-Lag Break)",
     Range = { 1, 15 },
     Increment = 1,
     Suffix = " bola",
@@ -6878,7 +6924,7 @@ BilliardTab:CreateSlider({
 })
 
 BilliardTab:CreateSlider({
-    Name = "Durasi Simulasi",
+    Name = "Durasi Simulasi Pantulan Maksimal",
     Range = { 1.5, 8.0 },
     Increment = 0.5,
     Suffix = " s",
@@ -6891,7 +6937,7 @@ BilliardTab:CreateSlider({
 })
 
 BilliardTab:CreateSlider({
-    Name = "Ketebalan Garis 3D",
+    Name = "Ketebalan Garis 3D Biliar",
     Range = { 0.02, 0.12 },
     Increment = 0.005,
     Suffix = " studs",
@@ -6904,7 +6950,7 @@ BilliardTab:CreateSlider({
 })
 
 BilliardTab:CreateButton({
-    Name = "Dump Debug Biliar",
+    Name = "Dump Debug Meja Biliar ke Clipboard",
     Callback = billiard.dumpBilliardDebugInfo,
 })
 
@@ -6912,14 +6958,14 @@ end
 
 -- ===========================================================================
 do
--- CATALOG 4: COMBAT & ESP
+-- CATALOG 4: COMBAT & VISUAL (ESP & Aimbot)
 -- ===========================================================================
 local CombatTab = Window:CreateTab("Catalog • Combat & ESP", 4483362458)
 
-CombatTab:CreateSection("1 • Player ESP")
+CombatTab:CreateSection("Katalog 1 • Player ESP")
 
 addFeature(CombatTab, {
-    name = "Player ESP",
+    name = "Player ESP (Highlight + Nama & Jarak)",
     flag = "JoytribeESP",
     key = "F1",
     get = function() return state.esp end,
@@ -6927,14 +6973,14 @@ addFeature(CombatTab, {
 })
 
 CombatTab:CreateToggle({
-    Name = "ESP Team Check",
+    Name = "ESP Team Check (Sembunyikan Satu Tim)",
     CurrentValue = CONFIG.ESP.TeamCheck,
     Flag = "JoytribeESPTeam",
     Callback = function(value) CONFIG.ESP.TeamCheck = value end,
 })
 
 CombatTab:CreateSlider({
-    Name = "Jarak Maks ESP",
+    Name = "Jarak Maksimal ESP",
     Range = { 100, 5000 },
     Increment = 100,
     Suffix = " studs",
@@ -6943,7 +6989,7 @@ CombatTab:CreateSlider({
     Callback = function(value) CONFIG.ESP.MaxDistance = value end,
 })
 
-CombatTab:CreateSection("2 • Camera Aimbot")
+CombatTab:CreateSection("Katalog 2 • Camera Aimbot")
 
 addFeature(CombatTab, {
     name = "Camera Aimbot",
@@ -6954,7 +7000,7 @@ addFeature(CombatTab, {
 })
 
 CombatTab:CreateDropdown({
-    Name = "Tombol Aimbot",
+    Name = "Tombol Aktivasi Aimbot",
     Options = { "Right Mouse", "Left Mouse", "E", "Q", "LeftShift", "Always" },
     CurrentOption = { CONFIG.Aim.ActivationKey },
     MultipleOptions = false,
@@ -6966,7 +7012,7 @@ CombatTab:CreateDropdown({
 })
 
 CombatTab:CreateDropdown({
-    Name = "Target Bagian Tubuh",
+    Name = "Bagian Tubuh Target",
     Options = { "Head", "HumanoidRootPart", "UpperTorso", "Torso" },
     CurrentOption = { CONFIG.Aim.TargetPart },
     MultipleOptions = false,
@@ -6978,7 +7024,7 @@ CombatTab:CreateDropdown({
 })
 
 CombatTab:CreateSlider({
-    Name = "Radius FOV",
+    Name = "Radius FOV Aimbot",
     Range = { 20, 600 },
     Increment = 5,
     Suffix = " px",
@@ -6988,7 +7034,7 @@ CombatTab:CreateSlider({
 })
 
 CombatTab:CreateSlider({
-    Name = "Smoothing Aimbot",
+    Name = "Kekuatan Aimbot (Smoothing)",
     Range = { 0.05, 1 },
     Increment = 0.05,
     CurrentValue = CONFIG.Aim.Strength,
@@ -6997,7 +7043,7 @@ CombatTab:CreateSlider({
 })
 
 CombatTab:CreateSlider({
-    Name = "Prediksi Target",
+    Name = "Prediksi Gerakan Target",
     Range = { 0, 0.5 },
     Increment = 0.01,
     Suffix = " s",
@@ -7014,14 +7060,14 @@ CombatTab:CreateToggle({
 })
 
 CombatTab:CreateToggle({
-    Name = "Wall Check",
+    Name = "Aimbot Wall Check (Terhalang Tembok)",
     CurrentValue = CONFIG.Aim.WallCheck,
     Flag = "JoytribeAimWall",
     Callback = function(value) CONFIG.Aim.WallCheck = value end,
 })
 
 CombatTab:CreateToggle({
-    Name = "Lingkaran FOV",
+    Name = "Tampilkan Lingkaran FOV",
     CurrentValue = CONFIG.Aim.ShowFov,
     Flag = "JoytribeAimShowFov",
     Callback = function(value) CONFIG.Aim.ShowFov = value end,
@@ -7035,10 +7081,10 @@ do
 -- ===========================================================================
 local MoveTab = Window:CreateTab("Catalog • Movement & TP", 4483362458)
 
-MoveTab:CreateSection("1 • Gerakan")
+MoveTab:CreateSection("Katalog 1 • Gerakan Karakter")
 
 addFeature(MoveTab, {
-    name = "Fly (WASD + Space/Ctrl)",
+    name = "Fly (WASD + Space / Ctrl)",
     flag = "JoytribeFly",
     key = "F",
     get = function() return state.fly end,
@@ -7056,7 +7102,7 @@ MoveTab:CreateSlider({
 })
 
 addFeature(MoveTab, {
-    name = "Speed Hack",
+    name = "Speed Hack (WalkSpeed)",
     flag = "JoytribeSpeed",
     key = "V",
     get = function() return state.speed end,
@@ -7064,7 +7110,7 @@ addFeature(MoveTab, {
 })
 
 MoveTab:CreateSlider({
-    Name = "WalkSpeed",
+    Name = "Nilai WalkSpeed",
     Range = { 16, 200 },
     Increment = 1,
     CurrentValue = CONFIG.Speed.WalkSpeed,
@@ -7073,7 +7119,7 @@ MoveTab:CreateSlider({
 })
 
 addFeature(MoveTab, {
-    name = "Noclip",
+    name = "Noclip (Tembus Dinding)",
     flag = "JoytribeNoclip",
     key = "N",
     get = function() return state.noclip end,
@@ -7087,10 +7133,10 @@ addFeature(MoveTab, {
     set = function(value) state.infJump = value; return true end,
 })
 
-MoveTab:CreateSection("2 • Teleport")
+MoveTab:CreateSection("Katalog 2 • Teleportasi")
 
 MoveTab:CreateSlider({
-    Name = "Kecepatan TP (0 = Instan)",
+    Name = "Kecepatan Gerak Teleport (0 = Instan)",
     Range = { 0, 500 },
     Increment = 10,
     Suffix = " studs/s",
@@ -7115,7 +7161,7 @@ local function otherPlayerNames()
 end
 
 local playerDropdown = MoveTab:CreateDropdown({
-    Name = "Pilih Pemain",
+    Name = "Pilih Pemain Target",
     Options = otherPlayerNames(),
     CurrentOption = {},
     MultipleOptions = false,
@@ -7127,7 +7173,7 @@ local playerDropdown = MoveTab:CreateDropdown({
 })
 
 MoveTab:CreateButton({
-    Name = "TP ke Pemain",
+    Name = "Teleport ke Pemain Terpilih",
     Callback = function()
         if selectedPlayerName then
             tpMod.teleportToPlayerByName(selectedPlayerName)
@@ -7138,7 +7184,7 @@ MoveTab:CreateButton({
 })
 
 MoveTab:CreateButton({
-    Name = "Refresh Daftar Pemain",
+    Name = "Segarkan Daftar Pemain",
     Callback = function()
         playerDropdown:Refresh(otherPlayerNames())
         notify("Daftar pemain diperbarui")
@@ -7146,12 +7192,12 @@ MoveTab:CreateButton({
 })
 
 MoveTab:CreateButton({
-    Name = "TP ke Kursor Mouse",
+    Name = "Teleport ke Arah Kursor Mouse",
     Callback = tpMod.teleportToMouse,
 })
 
 MoveTab:CreateKeybind({
-    Name = "Keybind • TP Mouse",
+    Name = "Keybind • Teleport ke Mouse",
     CurrentKeybind = "T",
     HoldToInteract = false,
     Flag = "JoytribeTPMouseKey",
@@ -7159,7 +7205,7 @@ MoveTab:CreateKeybind({
 })
 
 MoveTab:CreateInput({
-    Name = "TP Koordinat (X, Y, Z)",
+    Name = "Koordinat Teleport (X, Y, Z)",
     PlaceholderText = "0, 50, 0",
     RemoveTextAfterFocusLost = false,
     Flag = "JoytribeTPCoords",
@@ -7177,12 +7223,12 @@ MoveTab:CreateInput({
 })
 
 MoveTab:CreateButton({
-    Name = "Simpan Posisi",
+    Name = "Simpan Posisi Saat Ini",
     Callback = tpMod.saveCurrentCFrame,
 })
 
 MoveTab:CreateButton({
-    Name = "Kembali ke Posisi",
+    Name = "Kembali ke Posisi Tersimpan",
     Callback = tpMod.returnSavedCFrame,
 })
 
@@ -7190,21 +7236,21 @@ end
 
 -- ===========================================================================
 do
--- CATALOG 6: TOOLS & SYSTEM
+-- CATALOG 6: TOOLS & SYSTEM (Anti-Cooldown, Auto-Use & Cleanup)
 -- ===========================================================================
 local SystemTab = Window:CreateTab("Catalog • Tools & System", 4483362458)
 
-SystemTab:CreateSection("1 • Tool & Utility")
+SystemTab:CreateSection("Katalog 1 • Tool & Utility")
 
 addFeature(SystemTab, {
-    name = "Anti-Cooldown Tool",
+    name = "Anti-Cooldown Tool (Eksperimental)",
     flag = "JoytribeCooldown",
     get = function() return state.cooldown end,
     set = function(value) cdMod.setCooldown(value); return true end,
 })
 
 SystemTab:CreateInput({
-    Name = "Pola Cooldown Tambahan",
+    Name = "Pola Nama Cooldown Tambahan (pisahkan koma)",
     PlaceholderText = "reload, casttime, stun",
     RemoveTextAfterFocusLost = false,
     Flag = "JoytribeCooldownPatterns",
@@ -7221,14 +7267,14 @@ SystemTab:CreateInput({
 })
 
 addFeature(SystemTab, {
-    name = "Auto-Use Tool",
+    name = "Auto-Use Tool Terpasang",
     flag = "JoytribeAutoUse",
     get = function() return state.autoUse end,
     set = function(value) state.autoUse = value; return true end,
 })
 
 SystemTab:CreateSlider({
-    Name = "Interval Auto-Use",
+    Name = "Interval Auto-Use Tool",
     Range = { 0.05, 2 },
     Increment = 0.05,
     Suffix = " s",
@@ -7237,10 +7283,10 @@ SystemTab:CreateSlider({
     Callback = function(value) CONFIG.AutoUse.Interval = value end,
 })
 
-SystemTab:CreateSection("2 • Sistem")
+SystemTab:CreateSection("Katalog 2 • Sistem & Keamanan")
 
 addFeature(SystemTab, {
-    name = "Anti-AFK",
+    name = "Anti-AFK (Cegah Kick 20 Menit)",
     flag = "JoytribeAntiAfk",
     default = true,
     get = function() return state.antiAfk end,
@@ -7248,7 +7294,7 @@ addFeature(SystemTab, {
 })
 
 SystemTab:CreateButton({
-    Name = "Matikan Semua & Tutup UI",
+    Name = "Matikan Semua Fitur & Hapus UI",
     Callback = function()
         if typeof(env.JoytribeRayfieldCleanup) == "function" then
             env.JoytribeRayfieldCleanup()
@@ -7314,4 +7360,4 @@ local function cleanup()
 end
 
 env.JoytribeRayfieldCleanup = cleanup
-notify("Joytribe | Alam Voice Ijin Tampil siap! Biliar 3D Guide default OFF (aktifkan saat dekat meja).")
+notify("Script Alam Voice izin tampil siap! Biliar 3D Guide aktif otomatis pada meja terdekat.")
