@@ -6493,8 +6493,10 @@ local function stepBilliardGuide()
                 local cuePull = (cfgView and cfgView.CuePull) or 2.6
                 local distTipToBall = math.sqrt((cueX - tx) ^ 2 + (cueY - ty) ^ 2)
                 local pulled = distTipToBall - ballRadius - cueGap
-                if pulled > 0.01 then
+                if pulled > 0.05 then
                     rawPower = math.clamp(pulled / cuePull, 0, 1)
+                else
+                    rawPower = 0
                 end
                 sourceTag = "3DCue"
             end
@@ -6530,7 +6532,7 @@ local function stepBilliardGuide()
             end
         end
 
-        if rawPower <= 0.005 and billiard.cachedPowerPct and billiard.cachedPowerPct:IsA("TextLabel") and billiard.cachedPowerPct.Visible then
+        if billiard.cachedPowerPct and billiard.cachedPowerPct:IsA("TextLabel") and billiard.cachedPowerPct.Visible then
             local pctNum = tonumber(string.match(billiard.cachedPowerPct.Text or "", "(%d+%.?%d*)"))
             if pctNum and pctNum >= 0 and pctNum <= 100 then
                 rawPower = math.clamp(pctNum / 100, 0, 1)
@@ -6550,9 +6552,12 @@ local function stepBilliardGuide()
         end
     end
 
-    -- Gunakan power aktual sejak >= 0.5% (1% tetap akurat 1%, hanya pakai DefaultTestPower saat belum ditarik / 0%)
+    -- Saat belum menarik tembak/power (0%), guide tetap aktif memakai 75% (DefaultTestPower).
+    -- Begitu bar power ditarik (>= 1%), otomatis beralih mengikuti % tembakan yang ditarik.
     local isPowerPreview = (rawPower <= 0.005)
-    local effectivePower = isPowerPreview and CONFIG.Billiard.DefaultTestPower or rawPower
+    local defaultPreviewPower = (type(CONFIG.Billiard.DefaultTestPower) == "number" and CONFIG.Billiard.DefaultTestPower > 0)
+        and CONFIG.Billiard.DefaultTestPower or 0.75
+    local effectivePower = isPowerPreview and defaultPreviewPower or rawPower
 
     -- 3. Adaptive Drag Budget + Full Unrounded Settle Pass (100% eksak saat stik diam!)
     local now = os.clock()
